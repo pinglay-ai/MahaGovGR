@@ -46,3 +46,20 @@
 - **Assigning an RM (`Executive Overview`)**: Selecting an RM from the roster saves ownership to the shared cloud database.
 - **Analyzing an Ad-Hoc GR (`Live AI Workbench`)**: Upload a scanned Marathi `.pdf` (up to 20 MB on Cloud Run), paste a `.gov.in` PDF URL, or paste Marathi/English text to extract instant outlay vs. release figures, verbatim proof, and product fit without modifying production records.
 - **Dispatching a Test Briefing (`Daily Email Briefing`)**: Click `Send Test Briefing` and enter `TEAM_ACCESS_PASSCODE` to authorize live email delivery.
+
+---
+
+## 5. Historical Backfill (e.g., From Nov 1) & Automatic Daily Incremental Mode
+
+- **One-Time / Resumable Historical Backfill (From Nov 1 Onwards)**:
+  - **Via Terminal:**
+    ```bash
+    # Actionable financial, scheme, IAS & Pune GRs since Nov 1 (resumable in chunks; skips any existing gr_code)
+    .venv/bin/python processor.py --since 2026-11-01 --financial-only --max-items 100
+    # Or process ALL unseen GRs since Nov 1 in one pass:
+    .venv/bin/python processor.py --since 2026-11-01 --financial-only --all
+    ```
+  - **Via GitHub Cloud UI (No Terminal Needed):** Open **GitHub -> Actions -> Daily Maharashtra Government Intelligence Run -> Run workflow**, enter `2026-11-01` in `since_date` (and e.g. `150` in `max_items`), and click **Run workflow**.
+  - Historical GRs older than 2 days are automatically archived in `emailed_at` + `data/run_ledger.json` so they populate the dashboard immediately **without** spamming the next morning's 08:00 AM email.
+- **Automatic Incremental Runs Thereafter (`python processor.py` / 08:00 AM Cron / `Sync Latest GRs`)**:
+  - Every subsequent run with no `--since` flag automatically computes `since_date = last_completed_run_date - 1 day` (catching late-evening `.gov.in` uploads AND automatically healing multi-day outages/weekends) while excluding every `gr_code` already stored in Turso before downloading PDFs or calling Gemini.

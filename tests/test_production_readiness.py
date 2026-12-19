@@ -1060,3 +1060,139 @@ def test_10_ssrf_email_masking_roster_guard_and_rate_limit(monkeypatch: pytest.M
     ]
     assert statuses[:12] == [200] * 12
     assert statuses[12] == 429
+
+
+# ==============================================================================
+# TEST 11: Nov 1+ Backfill Window, Historical Email Archive & Incremental Watermark
+# ==============================================================================
+def test_11_date_range_backfill_and_incremental_watermark_dedup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import datetime as dt
+    from ingestion import _in_date_window
+
+    today = dt.date.today()
+    yesterday_iso = (today - dt.timedelta(days=1)).isoformat()
+    today_iso = today.isoformat()
+    ledger_file = tmp_path / "incremental_ledger.json"
+
+    catalog = [
+        {
+            "gr_code": "2026102511110001",
+            "gr_number": "UDD-OCT-OLD",
+            "gr_date": "2026-10-25",
+            "department_code": "UDD",
+            "department_name": "Urban Development Department",
+            "subject_en": "October sanction of ₹30.00 Crore to PMC",
+            "raw_text_en": "Sanctioned release of ₹30.00 Crore to PMC Pune.",
+            "source_url": "https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/2026102511110001.pdf",
+            "pdf_sha256": "sha-oct-1",
+        },
+        {
+            "gr_code": "2026110511110002",
+            "gr_number": "UDD-NOV-05",
+            "gr_date": "2026-11-05",
+            "department_code": "UDD",
+            "department_name": "Urban Development Department",
+            "subject_en": "November sanction of ₹40.00 Crore to PMRDA Pune",
+            "raw_text_en": "Immediate release of ₹40.00 Crore to PMRDA Pune Escrow.",
+            "source_url": "https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/2026110511110002.pdf",
+            "pdf_sha256": "sha-nov-2",
+        },
+        {
+            "gr_code": "2026112211110003",
+            "gr_number": "SJD-NOV-22",
+            "gr_date": "2026-11-22",
+            "department_code": "SJD",
+            "department_name": "Social Justice & Special Assistance",
+            "subject_en": "November scholarship release of ₹18.00 Crore to SARTHI Pune",
+            "raw_text_en": "Immediate release of ₹18.00 Crore to SARTHI Pune.",
+            "source_url": "https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/2026112211110003.pdf",
+            "pdf_sha256": "sha-nov-3",
+        },
+    ]
+
+    captured_calls: List[Dict[str, Any]] = []
+    extract_calls = {"count": 0}
+    orig_extract = GRExtractor.extract
+
+    def _spy_extract(self, gr_record, pdf_bytes=None):
+        extract_calls["count"] += 1
+        return orig_extract(self, gr_record, pdf_bytes=pdf_bytes)
+
+    monkeypatch.setattr(GRExtractor, "extract", _spy_extract)
+
+    def _mock_windowed_fetch(
+        last_commit_hash=None,
+        max_items=25,
+        allow_playwright=True,
+        since_date=None,
+        until_date=None,
+        exclude_codes=None,
+        financial_only=False,
+    ):
+        skip = set(exclude_codes or set())
+        captured_calls.append({"since_date": since_date, "until_date": until_date, "excluded_count": len(skip)})
+        matched = [
+            dict(r)
+            for r in catalog
+            if _in_date_window(r["gr_date"], since_date, until_date) and r["gr_code"] not in skip
+        ]
+        return matched[:max_items], "sha-nov-backfill", "tier2_orgpedia", None
+
+    proc = GRProcessor(config_path=str(ROOT_DIR / "config.yaml"), mode="production")
+    monkeypatch.setattr(proc.ingestion_source, "fetch_latest_updates", _mock_windowed_fetch)
+
+    # 1. Run backfill from Nov 1 (`2026-11-01`): Oct 25 excluded, 2 Nov GRs ingested & archived for email
+    backfill_res = proc.run_daily_pipeline(
+        max_items=100,
+        allow_playwright=False,
+        since_date="2026-11-01",
+        archive_historical_emails=True,
+        ledger_path=str(ledger_file),
+    )
+    assert backfill_res["grs_processed"] == 2
+    assert backfill_res["archived_historical_emails"] == 2
+    assert extract_calls["count"] == 2
+    assert proc.session.query(GRDocument).count() == 2
+
+    # Morning email cron right after backfill -> 0 historical November emails spammed!
+    email_gen = IntelligenceEmailGenerator(mode="production", ledger_path=str(ledger_file))
+    briefing_after_backfill = email_gen.generate_daily_briefing(include_already_emailed=False)
+    assert briefing_after_backfill["included_gr_codes"] == []
+
+    # 2. Next execution with NO flags -> automatically runs incrementally (`today - 1 day`) with 2 codes excluded
+    inc_noop = proc.run_daily_pipeline(allow_playwright=False, ledger_path=str(ledger_file))
+    assert inc_noop["since_date"] == yesterday_iso
+    assert captured_calls[-1]["excluded_count"] == 2
+    assert inc_noop["grs_processed"] == 0
+    assert extract_calls["count"] == 2  # Zero duplicate Gemini calls
+
+    # 3. Simulate a 3-day weekend/outage gap + 1 brand-new incremental GR arriving today
+    last_run_row = proc.session.query(DailyRun).order_by(DailyRun.id.desc()).first()
+    last_run_row.run_date = today - dt.timedelta(days=3)
+    proc.session.commit()
+
+    catalog.append(
+        {
+            "gr_code": "2026122011110099",
+            "gr_number": "UDD-TODAY-NEW",
+            "gr_date": today_iso,
+            "department_code": "UDD",
+            "department_name": "Urban Development Department",
+            "subject_en": "Fresh today sanction of ₹60.00 Crore to PCMC Pune",
+            "raw_text_en": "Immediate release of ₹60.00 Crore to PCMC Pune.",
+            "source_url": "https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/2026122011110099.pdf",
+            "pdf_sha256": "sha-today-99",
+        }
+    )
+
+    inc_delta = proc.run_daily_pipeline(allow_playwright=False, ledger_path=str(ledger_file))
+    assert inc_delta["since_date"] == (today - dt.timedelta(days=4)).isoformat()
+    assert inc_delta["grs_processed"] == 1
+    assert extract_calls["count"] == 3  # Only the 1 new GR extracted!
+    assert proc.session.query(GRDocument).count() == 3
+
+    # Morning email ONLY includes the 1 brand-new incremental GR (`2026122011110099`), never November rows
+    fresh_briefing = email_gen.generate_daily_briefing(include_already_emailed=False)
+    assert fresh_briefing["included_gr_codes"] == ["2026122011110099"]
+    email_gen.session.close()
+    proc.session.close()

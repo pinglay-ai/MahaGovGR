@@ -5,6 +5,23 @@ on:
     # Runs at 02:30 UTC (08:00 AM IST) every morning
     - cron: '30 2 * * *'
   workflow_dispatch:
+    inputs:
+      since_date:
+        description: "Optional backfill start date (YYYY-MM-DD, e.g. 2026-11-01). Leave blank for daily incremental run."
+        required: false
+        default: ""
+      until_date:
+        description: "Optional end date (YYYY-MM-DD). Leave blank for today."
+        required: false
+        default: ""
+      max_items:
+        description: "Max unseen GRs to process (blank = 25 daily / 100 backfill; use 800 for full month)."
+        required: false
+        default: ""
+      financial_only:
+        description: "Backfill only financial, scheme, IAS, and Pune GRs (true/false)"
+        required: false
+        default: "true"
 
 permissions:
   contents: write
@@ -16,7 +33,7 @@ concurrency:
 jobs:
   intelligence_pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       APP_MODE: production
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -53,8 +70,26 @@ jobs:
           playwright install --with-deps chromium
 
       - name: Run Live Ingestion, Multimodal Gemini PDF Extraction & Turso Sync
+        env:
+          INPUT_SINCE: ${{ inputs.since_date }}
+          INPUT_UNTIL: ${{ inputs.until_date }}
+          INPUT_MAX_ITEMS: ${{ inputs.max_items }}
+          INPUT_FIN_ONLY: ${{ inputs.financial_only }}
         run: |
-          python processor.py
+          ARGS=()
+          if [ -n "${INPUT_SINCE}" ]; then
+            ARGS+=(--since "${INPUT_SINCE}")
+            if [ "${INPUT_FIN_ONLY}" = "true" ]; then
+              ARGS+=(--financial-only)
+            fi
+          fi
+          if [ -n "${INPUT_UNTIL}" ]; then
+            ARGS+=(--until "${INPUT_UNTIL}")
+          fi
+          if [ -n "${INPUT_MAX_ITEMS}" ]; then
+            ARGS+=(--max-items "${INPUT_MAX_ITEMS}")
+          fi
+          python processor.py "${ARGS[@]}"
 
       - name: Generate & Dispatch 08:00 AM Kotak GBD Morning Briefing
         run: |

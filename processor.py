@@ -15,6 +15,7 @@ Production Processing & Scoring Engine for Maharashtra Government Intelligence.
 ================================================================================
 """
 
+import argparse
 import datetime
 import hashlib
 import json
@@ -23,6 +24,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
+from sqlalchemy import func
 
 from ai_extractor import GRExtractor
 from database import (
@@ -38,6 +40,7 @@ from database import (
     SchemeAllocation,
     get_session,
     init_db,
+    record_ledger_run,
 )
 from ingestion import MahGRsGitHubSource, normalize_gr_code
 
@@ -74,13 +77,39 @@ class GRProcessor:
                 return yaml.safe_load(f) or {}
         return {}
 
+    def _compute_incremental_since_date(self, last_completed: Optional[DailyRun]) -> str:
+        """
+        Returns `YYYY-MM-DD` watermark with a 1-day safety overlap so late-evening `.gov.in`
+        uploads are caught while `exclude_codes` prevents any duplicate processing.
+        """
+        max_gr_date = self.session.query(func.max(GRDocument.gr_date)).scalar()
+        if (
+            last_completed is not None
+            and last_completed.run_date is not None
+            and (last_completed.ingestion_tier or "") != "partial_window"
+        ):
+            anchor = last_completed.run_date
+        elif max_gr_date is not None:
+            anchor = max_gr_date
+        else:
+            return (datetime.date.today() - datetime.timedelta(days=2)).isoformat()
+        return (anchor - datetime.timedelta(days=1)).isoformat()
+
     def run_daily_pipeline(
         self,
         max_items: Optional[int] = None,
         allow_playwright: bool = True,
+        since_date: Optional[str] = None,
+        until_date: Optional[str] = None,
+        financial_only: bool = False,
+        archive_historical_emails: bool = False,
+        ledger_path: str = "data/run_ledger.json",
     ) -> Dict[str, Any]:
         """
         Executes the live Maharashtra Government Intelligence pipeline.
+        - Supports explicit historical backfills (`since_date="2026-11-01"`).
+        - When `since_date` is omitted, automatically runs incrementally from the last
+          completed watermark (minus 1-day overlap) and skips all stored `gr_code` rows.
         Refuses to run if `mode != "production"`.
         """
         if self.mode != "production":
@@ -96,13 +125,6 @@ class GRProcessor:
             else int(self.config.get("ingestion", {}).get("primary_source", {}).get("batch_size", 25))
         )
 
-        logger.info(
-            "Starting live Maharashtra GR pipeline (date=%s, max_items=%d, allow_playwright=%s)",
-            run_date,
-            batch_limit,
-            allow_playwright,
-        )
-
         last_completed = (
             self.session.query(DailyRun)
             .filter(DailyRun.status == "Completed")
@@ -110,11 +132,34 @@ class GRProcessor:
             .first()
         )
         last_commit = last_completed.last_commit_hash if last_completed else None
+        existing_codes: set[str] = {
+            str(r[0]) for r in self.session.query(GRDocument.gr_code).all() if r[0]
+        }
+
+        effective_since = (since_date or "").strip()[:10] or None
+        effective_until = (until_date or "").strip()[:10] or None
+        is_explicit_backfill = effective_since is not None
+        if effective_since is None and (last_completed is not None or existing_codes):
+            effective_since = self._compute_incremental_since_date(last_completed)
+
+        logger.info(
+            "Starting live Maharashtra GR pipeline (date=%s, since=%s, until=%s, existing_db_grs=%d, max_items=%d, allow_playwright=%s)",
+            run_date,
+            effective_since or "initial",
+            effective_until or "today",
+            len(existing_codes),
+            batch_limit,
+            allow_playwright,
+        )
 
         ing_result = self.ingestion_source.fetch_latest_updates(
-            last_commit_hash=last_commit,
+            last_commit_hash=None if is_explicit_backfill else last_commit,
             max_items=batch_limit,
             allow_playwright=allow_playwright,
+            since_date=effective_since,
+            until_date=effective_until,
+            exclude_codes=existing_codes,
+            financial_only=financial_only,
         )
         if len(ing_result) == 4:
             gr_records, new_commit, tier_used, error_detail = ing_result
@@ -168,6 +213,8 @@ class GRProcessor:
         orange_count = 0
         total_funds = 0.0
         pune_funds = 0.0
+        archived_email_codes: List[str] = []
+        historical_cutoff = run_date - datetime.timedelta(days=2)
 
         for gr_raw in gr_records:
             try:
@@ -211,6 +258,15 @@ class GRProcessor:
                         elif alert.level == "ORANGE":
                             orange_count += 1
 
+                    # Prevent multi-week historical backfills from spamming tomorrow's 8:00 AM briefing
+                    if archive_historical_emails and gr_doc.gr_date and gr_doc.gr_date < historical_cutoff:
+                        stamp = _utcnow()
+                        gr_doc.emailed_at = stamp
+                        for alert in alerts:
+                            alert.emailed_at = stamp
+                        self.session.commit()
+                        archived_email_codes.append(gr_code)
+
                     self._save_officer_transfers_from_extraction(
                         transfers=extraction.get("officer_transfers") or [],
                         source_url=gr_doc.source_url or "",
@@ -221,29 +277,43 @@ class GRProcessor:
                 self.session.rollback()
                 logger.error("Error processing GR %s: %s", gr_raw.get("gr_code") or gr_raw.get("gr_number"), exc, exc_info=True)
 
-        # Grounded IAS / Commissioner / Collector movement scan
-        grounded_count = self._ingest_grounded_ias_transfers()
+        # Grounded IAS / Commissioner / Collector movement scan (skip during bounded historical range backfills)
+        grounded_count = 0 if (effective_until and effective_until < run_date.isoformat()) else self._ingest_grounded_ias_transfers()
 
         # Refresh Department & Agency metrics from live DB rows
         self._recalculate_department_and_agency_scores()
 
+        effective_tier = (
+            "partial_window"
+            if (effective_until and effective_until < run_date.isoformat())
+            else tier_used
+        )
         daily_run.status = "Completed"
         daily_run.end_time = _utcnow()
-        daily_run.ingestion_tier = tier_used
+        daily_run.ingestion_tier = effective_tier
         daily_run.grs_processed = processed_count
         daily_run.red_alerts_count = red_count
         daily_run.orange_alerts_count = orange_count
         daily_run.total_fund_tracked_cr = round(total_funds, 2)
         daily_run.pune_fund_tracked_cr = round(pune_funds, 2)
         daily_run.log_messages = (
-            f"Completed via {tier_used}: processed={processed_count}, skipped_existing={skipped_existing}, "
-            f"red_alerts={red_count}, grounded_officers={grounded_count}."
+            f"Completed via {tier_used} (since={effective_since}, until={effective_until or 'today'}): "
+            f"processed={processed_count}, skipped_existing={skipped_existing}, "
+            f"red_alerts={red_count}, archived_historical={len(archived_email_codes)}, grounded_officers={grounded_count}."
         )
         self.session.commit()
 
+        if archived_email_codes:
+            record_ledger_run(
+                {"mode": "historical_backfill", "since_date": effective_since, "archived_count": len(archived_email_codes)},
+                emailed_gr_codes=archived_email_codes,
+                path=ledger_path,
+            )
+
         logger.info(
-            "Pipeline completed (%s): %d processed, %d skipped, %d RED alerts, ₹%.2f Cr released.",
+            "Pipeline completed (%s, since=%s): %d processed, %d skipped, %d RED alerts, ₹%.2f Cr released.",
             tier_used,
+            effective_since or "initial",
             processed_count,
             skipped_existing,
             red_count,
@@ -253,9 +323,12 @@ class GRProcessor:
             "run_id": daily_run.id,
             "status": "Completed",
             "ingestion_tier": tier_used,
+            "since_date": effective_since,
+            "until_date": effective_until,
             "grs_fetched": len(gr_records),
             "grs_processed": processed_count,
             "grs_skipped_existing": skipped_existing,
+            "archived_historical_emails": len(archived_email_codes),
             "red_alerts": red_count,
             "orange_alerts": orange_count,
             "total_fund_cr": round(total_funds, 2),
@@ -275,7 +348,7 @@ class GRProcessor:
         raw_gr_number = str(ext.get("gr_number") or gr_raw.get("gr_number") or f"GR-{gr_code}").strip()[:95]
         dept_name = str(ext.get("department") or gr_raw.get("department_name") or "General Administration Department")
         dept = self._resolve_department(dept_name, gr_raw.get("department_code"))
-        gr_date = self._parse_date(ext.get("gr_date") or gr_raw.get("gr_date"))
+        gr_date = self._parse_date(gr_raw.get("gr_date") or ext.get("gr_date"))
 
         if existing_gr is None:
             existing_gr = self.session.query(GRDocument).filter(GRDocument.gr_code == gr_code).first()
@@ -723,9 +796,60 @@ class GRProcessor:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Maharashtra Government GR Ingestion & Incremental Intelligence Processor"
+    )
+    parser.add_argument(
+        "--since",
+        dest="since_date",
+        default="",
+        help="Backfill start date in YYYY-MM-DD (e.g. 2026-11-01). Omit for automatic daily incremental mode.",
+    )
+    parser.add_argument(
+        "--until",
+        dest="until_date",
+        default="",
+        help="Optional end date in YYYY-MM-DD (defaults to today).",
+    )
+    parser.add_argument(
+        "--max-items",
+        type=int,
+        default=None,
+        help="Maximum unseen GRs to process in this run (default: config batch_size=25, or 100 when --since is set).",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Process all matching unseen GRs in the date window (sets max_items=2000).",
+    )
+    parser.add_argument(
+        "--financial-only",
+        action="store_true",
+        help="Filter backfill to actionable financial/scheme/IAS/Pune GRs.",
+    )
+    parser.add_argument(
+        "--no-playwright",
+        action="store_true",
+        help="Use direct Orgpedia mirror + .gov.in PDF fetch without launching Chromium.",
+    )
+    parser.add_argument(
+        "--send-historical-emails",
+        action="store_true",
+        help="Allow backfilled GRs older than 2 days to remain queued for morning email (default archives them).",
+    )
+    args = parser.parse_args()
+
+    effective_max = 2000 if args.all else (args.max_items if args.max_items is not None else (100 if args.since_date else None))
     app_mode = os.getenv("APP_MODE", "production").strip().lower()
     processor = GRProcessor(mode=app_mode)
-    summary = processor.run_daily_pipeline()
+    summary = processor.run_daily_pipeline(
+        max_items=effective_max,
+        allow_playwright=not args.no_playwright,
+        since_date=args.since_date or None,
+        until_date=args.until_date or None,
+        financial_only=args.financial_only,
+        archive_historical_emails=bool(args.since_date and not args.send_historical_emails),
+    )
     print("Pipeline Execution Summary:", json.dumps(summary, indent=2, default=str))
     if summary.get("status") == "Failed":
         from email_generator import IntelligenceEmailGenerator
