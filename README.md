@@ -6,10 +6,11 @@
 
 ---
 
-## Live Cloud Deployments
+## Live Cloud Deployments & Demo Video
 
 - **Primary (Google Cloud Run `asia-south1` Mumbai + Vertex AI `gemini-3.8-flash`):** https://kotak-maha-gbd-monitor-304493249304.asia-south1.run.app
 - **24/7 Permanent Cloud Mirror (Vercel `bom1` Mumbai + Turso Cloud):** https://kotak-mahagov-gbd.vercel.app
+- **1080p Narrated Demo Video (`1m48s` MP4):** https://github.com/pinglay-ai/MahaGovGR/releases/tag/v2.1.0 (Direct file: https://github.com/pinglay-ai/MahaGovGR/releases/download/v2.1.0/MahaGov_GBD_Pulse_Demo.mp4)
 
 ---
 
