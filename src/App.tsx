@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { AlertTriangle, CheckCircle2, Info, ArrowRight, X, Database, Lock } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, ArrowRight, X, Database, Lock, RefreshCw } from "lucide-react";
 import { Header } from "./components/Header";
 import { ExecutiveOverview } from "./components/ExecutiveOverview";
 import { FundFlowExplorer } from "./components/FundFlowExplorer";
@@ -49,6 +49,8 @@ export function App() {
   const [schemes, setSchemes] = useState<SchemeRecord[]>([]);
   const [officers, setOfficers] = useState<OfficerRecord[]>([]);
   const [selectedGrId, setSelectedGrId] = useState<number | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<SyncNotice | null>(null);
   const [pinRequired, setPinRequired] = useState<boolean>(false);
@@ -59,10 +61,44 @@ export function App() {
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinSubmitting, setPinSubmitting] = useState<boolean>(false);
   const pendingActionRef = useRef<(() => void) | null>(null);
+  const modalCardRef = useRef<HTMLDivElement | null>(null);
   const fetchSeqRef = useRef(0);
 
   const getModeHeaders = (isDemo: boolean): Record<string, string> =>
     isDemo ? { "X-Kotak-Data-Mode": "demo" } : {};
+
+  const closePinModal = () => {
+    setPinModalOpen(false);
+    pendingActionRef.current = null;
+  };
+
+  useEffect(() => {
+    if (!pinModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closePinModal();
+        return;
+      }
+      if (e.key === "Tab" && modalCardRef.current) {
+        const focusables = modalCardRef.current.querySelectorAll<HTMLElement>(
+          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pinModalOpen]);
 
   const requestActionPin = (actionLabel: string, retryCallback?: () => void) => {
     setActionUnlocked(false);
@@ -118,9 +154,13 @@ export function App() {
     setActionUnlocked(false);
   };
 
-  const fetchAllData = async (isDemo: boolean = demoMode) => {
+  const fetchAllData = async (isDemo: boolean = demoMode, showSkeleton: boolean = false) => {
     const seq = ++fetchSeqRef.current;
     const headers = getModeHeaders(isDemo);
+    if (showSkeleton) {
+      setIsLoading(true);
+    }
+    setLoadError(null);
 
     try {
       const [authRes, sumRes, alertRes, grRes, schemeRes, officerRes] = await Promise.all([
@@ -134,33 +174,41 @@ export function App() {
 
       if (seq !== fetchSeqRef.current) return;
 
+      if (!sumRes.ok) {
+        throw new Error(`Dashboard summary returned HTTP ${sumRes.status}.`);
+      }
+
       if (authRes.ok) {
         const authJson = await authRes.json();
         setPinRequired(Boolean(authJson.pin_required));
         setActionUnlocked(Boolean(authJson.unlocked));
       }
-      if (sumRes.ok) {
-        const sumJson = await sumRes.json();
-        setMetrics({ ...EMPTY_METRICS, ...sumJson });
-      }
+      const sumJson = await sumRes.json();
+      setMetrics({ ...EMPTY_METRICS, ...sumJson });
       if (alertRes.ok) setAlerts(await alertRes.json());
       if (grRes.ok) setGrs(await grRes.json());
       if (schemeRes.ok) setSchemes(await schemeRes.json());
       if (officerRes.ok) setOfficers(await officerRes.json());
-    } catch (err) {
-      console.error("Failed to load intelligence data:", err);
+    } catch (err: any) {
+      if (seq === fetchSeqRef.current) {
+        setLoadError(err?.message || "Unable to load intelligence data from server.");
+      }
+    } finally {
+      if (seq === fetchSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    fetchAllData(demoMode);
+    fetchAllData(demoMode, true);
   }, [demoMode]);
 
   const handleToggleDemoMode = (nextDemo: boolean) => {
     setDemoMode(nextDemo);
     setSelectedGrId(null);
     setSyncNotice(null);
-    // Reset displayed state immediately so switching modes never flashes stale figures
+    setIsLoading(true);
     setMetrics({
       ...EMPTY_METRICS,
       mode: nextDemo ? "demo" : "production",
@@ -247,19 +295,25 @@ export function App() {
     }
   };
 
-  const handleRunPipeline = () => {
-    executeSyncPipeline();
+  const handleSelectTab = (nextTab: string) => {
+    setActiveTab(nextTab);
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const handleInspectGR = (grId: number) => {
     setSelectedGrId(grId);
     setActiveTab("fund_flow");
+    setTimeout(() => {
+      if (window.innerWidth < 1024) {
+        document.getElementById("gr-detail-inspector")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      } else {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    }, 60);
   };
 
-  const handleAlertUpdated = (alertId: number, assignedToRm: string) => {
-    setAlerts((prev) =>
-      prev.map((a) => (a.id === alertId ? { ...a, assigned_to_rm: assignedToRm } : a))
-    );
+  const handleAlertUpdated = (alertId: number, updates: Partial<AlertRecord>) => {
+    setAlerts((prev) => prev.map((a) => (a.id === alertId ? { ...a, ...updates } : a)));
   };
 
   const storageBadgeLabel =
@@ -277,35 +331,41 @@ export function App() {
     <div className="min-h-screen bg-slate-100/70 text-slate-900 flex flex-col font-sans">
       <Header
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        setActiveTab={handleSelectTab}
         redAlertCount={metrics.red_alerts_count}
-        onRefresh={handleRunPipeline}
+        onRefresh={executeSyncPipeline}
         isRefreshing={isRefreshing}
         demoMode={demoMode}
         onToggleDemoMode={handleToggleDemoMode}
+        pinRequired={pinRequired}
+        actionUnlocked={actionUnlocked}
+        onLock={handleLockActions}
       />
 
-      {/* Team Action PIN Modal (Read-only dashboard stays open for peer review) */}
+      {/* Team Action PIN Modal */}
       {pinModalOpen && (
         <div
           id="action-pin-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pin-modal-title"
           className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
         >
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full overflow-hidden">
+          <div
+            ref={modalCardRef}
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full overflow-hidden"
+          >
             <div className="bg-[#C7222A] text-white px-5 py-4 flex items-center justify-between">
               <div className="flex items-center space-x-2">
                 <Lock className="w-4 h-4" />
-                <h3 className="text-sm font-extrabold tracking-tight">
+                <h3 id="pin-modal-title" className="text-sm font-extrabold tracking-tight">
                   Kotak GBD Team Passcode Required
                 </h3>
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setPinModalOpen(false);
-                  pendingActionRef.current = null;
-                }}
-                className="text-white/80 hover:text-white cursor-pointer"
+                onClick={closePinModal}
+                className="text-white/90 hover:text-white cursor-pointer"
                 aria-label="Close passcode prompt"
               >
                 <X className="w-4 h-4" />
@@ -337,6 +397,7 @@ export function App() {
               {pinError && (
                 <div
                   id="kotak-pin-error"
+                  role="alert"
                   className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs font-semibold text-red-700"
                 >
                   {pinError}
@@ -345,11 +406,8 @@ export function App() {
               <div className="flex items-center justify-end space-x-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => {
-                    setPinModalOpen(false);
-                    pendingActionRef.current = null;
-                  }}
-                  className="px-3.5 py-2 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                  onClick={closePinModal}
+                  className="px-3.5 py-2 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -371,7 +429,7 @@ export function App() {
       {demoMode && (
         <div
           id="demo-quarantine-banner"
-          className="bg-amber-500 text-slate-950 border-b border-amber-600 shadow-xs"
+          className="bg-amber-400 text-slate-950 border-b border-amber-500 shadow-xs"
         >
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs">
             <div className="flex items-center space-x-2 font-bold">
@@ -382,11 +440,36 @@ export function App() {
             </div>
             <button
               id="exit-demo-mode-btn"
+              type="button"
               onClick={() => handleToggleDemoMode(false)}
               className="inline-flex items-center space-x-1 px-3 py-1 rounded-md bg-slate-950 text-white font-bold hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
             >
               <span>Return to Live Production</span>
               <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Network Load Error Banner */}
+      {loadError && (
+        <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4">
+          <div
+            id="load-error-banner"
+            role="alert"
+            className="rounded-lg px-4 py-3 border bg-red-50 border-red-200 text-red-900 text-xs font-semibold flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center space-x-2">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              <span>{loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchAllData(demoMode, true)}
+              className="inline-flex items-center space-x-1 px-3 py-1 rounded bg-red-700 text-white font-bold hover:bg-red-800 cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Retry</span>
             </button>
           </div>
         </div>
@@ -418,8 +501,9 @@ export function App() {
               <span>{syncNotice.message}</span>
             </div>
             <button
+              type="button"
               onClick={() => setSyncNotice(null)}
-              className="text-slate-500 hover:text-slate-800 cursor-pointer"
+              className="text-slate-600 hover:text-slate-900 cursor-pointer"
               aria-label="Dismiss notice"
             >
               <X className="w-4 h-4" />
@@ -429,82 +513,99 @@ export function App() {
       )}
 
       <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 flex-1">
-        {activeTab === "overview" && (
-          <ExecutiveOverview
-            metrics={metrics}
-            alerts={alerts}
-            grs={grs}
-            demoMode={demoMode}
-            pinRequired={pinRequired}
-            actionUnlocked={actionUnlocked}
-            onRequirePin={requestActionPin}
-            onSelectGR={handleInspectGR}
-            onSyncNow={handleRunPipeline}
-            onEnableDemo={() => handleToggleDemoMode(true)}
-            onAlertUpdated={handleAlertUpdated}
-          />
-        )}
+        {isLoading && (activeTab === "overview" || activeTab === "fund_flow" || activeTab === "schemes" || activeTab === "officers") ? (
+          <div id="dashboard-loading-skeleton" className="space-y-6 animate-pulse" aria-busy="true">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+              {[1, 2, 3, 4, 5].map((n) => (
+                <div key={n} className="bg-white rounded-xl p-5 border border-slate-200 h-28 space-y-3">
+                  <div className="h-3 bg-slate-200 rounded w-2/3" />
+                  <div className="h-7 bg-slate-200 rounded w-1/2" />
+                  <div className="h-2.5 bg-slate-100 rounded w-3/4" />
+                </div>
+              ))}
+            </div>
+            <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4">
+              <div className="h-4 bg-slate-200 rounded w-64" />
+              {[1, 2, 3].map((n) => (
+                <div key={n} className="h-20 bg-slate-100 rounded-lg" />
+              ))}
+            </div>
+          </div>
+        ) : (
+          <>
+            {activeTab === "overview" && (
+              <ExecutiveOverview
+                metrics={metrics}
+                alerts={alerts}
+                demoMode={demoMode}
+                onRequirePin={requestActionPin}
+                onSelectGR={handleInspectGR}
+                onSyncNow={executeSyncPipeline}
+                onEnableDemo={() => handleToggleDemoMode(true)}
+                onAlertUpdated={handleAlertUpdated}
+              />
+            )}
 
-        {activeTab === "fund_flow" && (
-          <FundFlowExplorer
-            grs={grs}
-            selectedGrId={selectedGrId}
-            onSelectGR={setSelectedGrId}
-          />
-        )}
+            {activeTab === "fund_flow" && (
+              <FundFlowExplorer
+                grs={grs}
+                selectedGrId={selectedGrId}
+                onSelectGR={setSelectedGrId}
+              />
+            )}
 
-        {activeTab === "pune_watch" && (
-          <PuneWatch
-            grs={grs}
-            demoMode={demoMode}
-            onSelectGR={handleInspectGR}
-            onEnableDemo={() => handleToggleDemoMode(true)}
-          />
-        )}
+            {activeTab === "pune_watch" && (
+              <PuneWatch
+                grs={grs}
+                demoMode={demoMode}
+                onSelectGR={handleInspectGR}
+                onEnableDemo={() => handleToggleDemoMode(true)}
+              />
+            )}
 
-        {activeTab === "schemes" && <SchemeTracker schemes={schemes} />}
+            {activeTab === "schemes" && <SchemeTracker schemes={schemes} />}
 
-        {activeTab === "officers" && <OfficerMovements officers={officers} />}
+            {activeTab === "officers" && <OfficerMovements officers={officers} />}
 
-        {activeTab === "ai_analyzer" && (
-          <LiveAIAnalyzer
-            demoMode={demoMode}
-            geminiModel={activeModelLabel}
-            pinRequired={pinRequired}
-            actionUnlocked={actionUnlocked}
-            onRequirePin={requestActionPin}
-          />
-        )}
+            {activeTab === "ai_analyzer" && (
+              <LiveAIAnalyzer
+                demoMode={demoMode}
+                geminiModel={activeModelLabel}
+                onRequirePin={requestActionPin}
+              />
+            )}
 
-        {activeTab === "email" && (
-          <DailyEmailPreview
-            demoMode={demoMode}
-            pinRequired={pinRequired}
-            actionUnlocked={actionUnlocked}
-            onRequirePin={requestActionPin}
-          />
+            {activeTab === "email" && (
+              <DailyEmailPreview
+                demoMode={demoMode}
+                pinRequired={pinRequired}
+                actionUnlocked={actionUnlocked}
+                onRequirePin={requestActionPin}
+              />
+            )}
+          </>
         )}
       </main>
 
       <footer className="bg-white border-t border-slate-200 py-4 mt-auto">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-2">
-          <div className="flex flex-col sm:flex-row justify-between items-center text-xs text-slate-500 gap-2">
+          <div className="flex flex-col sm:flex-row justify-between items-center text-xs text-slate-600 gap-2">
             <div>
               <strong>Kotak Mahindra Bank &bull; Government Business Division</strong> (Maharashtra &amp; Pune Regional Watch)
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <span>
                 Sources:{" "}
-                <code className="bg-slate-100 px-1 py-0.5 rounded text-slate-700 font-bold">
+                <code className="bg-slate-100 px-1 py-0.5 rounded text-slate-800 font-bold">
                   gr.maharashtra.gov.in
                 </code>{" "}
                 +{" "}
-                <code className="bg-slate-100 px-1 py-0.5 rounded text-slate-700 font-bold">
+                <code className="bg-slate-100 px-1 py-0.5 rounded text-slate-800 font-bold">
                   orgpedia/mahGRs
                 </code>
               </span>
               <span>&bull;</span>
-              <span className="font-semibold text-slate-700">
+              <span className="font-semibold text-slate-800">
                 AI: Google {activeModelLabel} Multimodal PDF
               </span>
               <span>&bull;</span>
@@ -512,9 +613,9 @@ export function App() {
                 id="footer-storage-badge"
                 className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-full font-bold border ${
                   storageBadgeLabel === "Demo Sandbox"
-                    ? "bg-amber-50 text-amber-800 border-amber-300"
+                    ? "bg-amber-50 text-amber-900 border-amber-300"
                     : storageBadgeLabel === "Turso Cloud"
-                    ? "bg-emerald-50 text-emerald-800 border-emerald-300"
+                    ? "bg-emerald-50 text-emerald-900 border-emerald-300"
                     : "bg-slate-100 text-slate-800 border-slate-300"
                 }`}
               >
@@ -523,7 +624,7 @@ export function App() {
               </span>
             </div>
           </div>
-          <p id="prototype-disclaimer" className="text-[11px] text-slate-400 text-center sm:text-left">
+          <p id="prototype-disclaimer" className="text-[11px] text-slate-600 text-center sm:text-left">
             Independent hackathon prototype built on 100% public Government of Maharashtra resolutions; institutional banking labels illustrate a GBD workflow and are not affiliated with or endorsed by Kotak Mahindra Bank Ltd.
           </p>
         </div>

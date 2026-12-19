@@ -21,11 +21,13 @@ import os
 import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import requests
 import urllib3
 import yaml
+
+from ai_extractor import safe_fetch_pdf_bytes
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -46,19 +48,21 @@ _DEPT_CODE_MAP: Dict[str, Tuple[str, str]] = {
     "mahrural": ("RDD", "Rural Development Department"),
     "water resources": ("WRD", "Water Resources Department"),
     "mahwater": ("WRD", "Water Resources Department"),
-    "water supply": ("WRD", "Water Supply and Sanitation Department"),
-    "mahsanit": ("WRD", "Water Supply and Sanitation Department"),
+    "water supply": ("WSSD", "Water Supply & Sanitation Department"),
+    "mahsanit": ("WSSD", "Water Supply & Sanitation Department"),
     "agriculture": ("AGR", "Agriculture & Farmers Welfare"),
     "mahagri": ("AGR", "Agriculture & Farmers Welfare"),
     "medical education": ("MED", "Medical Education & Drugs"),
     "mahmed": ("MED", "Medical Education & Drugs"),
-    "public health": ("MED", "Public Health Department"),
-    "mahhea": ("MED", "Public Health Department"),
+    "public health": ("PHD", "Public Health Department"),
+    "mahhea": ("PHD", "Public Health Department"),
     "school education": ("EDU", "School Education & Sports"),
     "mahedu": ("EDU", "School Education & Sports"),
-    "higher and technical": ("EDU", "Higher & Technical Education"),
-    "mahtech": ("EDU", "Higher & Technical Education"),
+    "higher and technical": ("HTE", "Higher & Technical Education"),
+    "mahtech": ("HTE", "Higher & Technical Education"),
     "industries": ("IND", "Industries, Energy & Labour"),
+    "energy": ("IND", "Industries, Energy & Labour"),
+    "labour": ("IND", "Industries, Energy & Labour"),
     "mahind": ("IND", "Industries, Energy & Labour"),
     "mahenergy": ("IND", "Industries, Energy & Labour"),
     "social justice": ("SJD", "Social Justice & Special Assistance"),
@@ -69,11 +73,12 @@ _DEPT_CODE_MAP: Dict[str, Tuple[str, str]] = {
     "mahhome": ("HOM", "Home Department"),
     "finance": ("FIN", "Finance Department"),
     "mahfin": ("FIN", "Finance Department"),
-    "planning": ("FIN", "Planning Department"),
-    "mahplan": ("FIN", "Planning Department"),
+    "planning": ("PLN", "Planning Department"),
+    "mahplan": ("PLN", "Planning Department"),
     "general administration": ("GAD", "General Administration Department"),
     "mahadmin": ("GAD", "General Administration Department"),
-    "revenue": ("GAD", "Revenue & Forest Department"),
+    "revenue": ("RFD", "Revenue & Forest Department"),
+    "mahrev": ("RFD", "Revenue & Forest Department"),
 }
 
 _ORGPEDIA_PRIORITY_DEPTS = (
@@ -90,6 +95,8 @@ _ORGPEDIA_PRIORITY_DEPTS = (
     "mahenergy2026",
     "mahmed2026",
     "mahhea",
+    "mahtech",
+    "mahrev",
     "mahsoc",
     "mahtrib",
     "mahhome",
@@ -199,9 +206,11 @@ def resolve_dept_info(raw_dept: Optional[str]) -> Tuple[str, str]:
         if key in lower:
             return val
     if cleaned:
-        words = [w for w in re.split(r"[\s,&\-]+", cleaned) if w and w.lower() not in ("department", "of", "and")]
-        code = "".join(w[0] for w in words[:4]).upper() or cleaned[:3].upper()
-        return code[:10], cleaned
+        alpha_only = re.sub(r"\([^)]*\)", " ", cleaned)
+        words = [w for w in re.split(r"[^A-Za-z]+", alpha_only) if w and w.lower() not in ("department", "of", "and")]
+        code = "".join(w[0] for w in words[:4]).upper() or "GEN"
+        clean_title = re.sub(r"\s*\(\d{4}[^)]*\)\s*", "", cleaned).strip() or cleaned
+        return code[:10], clean_title
     return "GAD", "General Administration Department"
 
 
@@ -261,27 +270,6 @@ class MahGRsGitHubSource(BaseIngestionSource):
             headers.update(extra)
         return headers
 
-    def fetch_live_batch(
-        self,
-        last_commit_hash: Optional[str] = None,
-        max_items: int = 25,
-        allow_playwright: bool = True,
-        since_date: Optional[str] = None,
-        until_date: Optional[str] = None,
-        exclude_codes: Optional[set[str]] = None,
-        financial_only: bool = False,
-    ) -> Tuple[List[Dict[str, Any]], str, str, Optional[str]]:
-        """Alias for `fetch_latest_updates` returning `(records, new_cursor, tier_used, error_detail)`."""
-        return self.fetch_latest_updates(
-            last_commit_hash=last_commit_hash,
-            max_items=max_items,
-            allow_playwright=allow_playwright,
-            since_date=since_date,
-            until_date=until_date,
-            exclude_codes=exclude_codes,
-            financial_only=financial_only,
-        )
-
     def fetch_latest_updates(
         self,
         last_commit_hash: Optional[str] = None,
@@ -327,7 +315,7 @@ class MahGRsGitHubSource(BaseIngestionSource):
         # ------------------------------------------------------------------
         # Tier 2: Orgpedia GitHub mirror (mahgetNewGRs3 + mahGRs)
         # ------------------------------------------------------------------
-        t2_records, t2_cursor, t2_err = self._fetch_tier2_orgpedia(
+        t2_records, t2_cursor, t2_err, t2_truncated = self._fetch_tier2_orgpedia(
             last_commit_hash=last_commit_hash,
             max_items=limit,
             since_date=since_date,
@@ -336,14 +324,16 @@ class MahGRsGitHubSource(BaseIngestionSource):
             financial_only=financial_only,
         )
         if t2_err is None:
+            tier_label = "partial_window" if t2_truncated else "tier2_orgpedia"
             logger.info(
-                "Tier 2 (Orgpedia GitHub) completed with %d unseen GRs (since=%s, until=%s, cursor=%s).",
+                "Tier 2 (Orgpedia GitHub) completed with %d unseen GRs (tier=%s, since=%s, until=%s, cursor=%s).",
                 len(t2_records),
+                tier_label,
                 since_date or "latest",
                 until_date or "today",
                 t2_cursor[:12],
             )
-            return t2_records, t2_cursor, "tier2_orgpedia", None
+            return t2_records, t2_cursor, tier_label, None
 
         errors.append(f"Tier2(orgpedia): {t2_err}")
         combined_error = " | ".join(errors)
@@ -442,7 +432,14 @@ class MahGRsGitHubSource(BaseIngestionSource):
                         if not pdf_url and re.fullmatch(r"\d{14,22}", gr_code):
                             pdf_url = f"{GOV_BASE_URL}/Site/Upload/Government%20Resolutions/English/{gr_code}.pdf"
 
-                        pdf_bytes = self._download_pdf_bytes(pdf_url, gr_code) if pdf_url else None
+                        pdf_bytes: Optional[bytes] = None
+                        if pdf_url:
+                            try:
+                                pdf_bytes, pdf_url = safe_fetch_pdf_bytes(
+                                    pdf_url, gr_code=gr_code, max_bytes=MAX_INGEST_PDF_BYTES, timeout=(3.5, 10.0)
+                                )
+                            except Exception:
+                                pdf_bytes = None
                         sha256_hex = (
                             hashlib.sha256(pdf_bytes).hexdigest()
                             if pdf_bytes
@@ -487,7 +484,7 @@ class MahGRsGitHubSource(BaseIngestionSource):
         until_date: Optional[str] = None,
         exclude_codes: Optional[set[str]] = None,
         financial_only: bool = False,
-    ) -> Tuple[List[Dict[str, Any]], str, Optional[str]]:
+    ) -> Tuple[List[Dict[str, Any]], str, Optional[str], bool]:
         http_errors: List[str] = []
         any_api_ok = False
         records_by_code: Dict[str, Dict[str, Any]] = {}
@@ -565,36 +562,32 @@ class MahGRsGitHubSource(BaseIngestionSource):
 
         if not any_api_ok:
             err_msg = "; ".join(http_errors) if http_errors else "Unable to reach GitHub Orgpedia repositories"
-            return [], last_commit_hash or "", err_msg
+            return [], last_commit_hash or "", err_msg, False
 
         sorted_records = sorted(
             records_by_code.values(),
             key=lambda r: (str(r.get("gr_date") or ""), str(r.get("gr_code") or "")),
             reverse=True,
         )
+        was_truncated = len(sorted_records) > max_items
         final_records = sorted_records[:max_items]
-        # Fetch raw PDF bytes prioritizing Pune & explicit Crore sanctions up to INGEST_PDF_BUDGET
-        default_pdf_budget = 15 if since_date else 6
-        pdf_budget = min(len(final_records), int(os.getenv("INGEST_PDF_BUDGET", str(default_pdf_budget))))
-        pdf_targets = sorted(
-            final_records,
-            key=lambda r: (
-                0 if any(k in (r.get("subject_en") or "").lower() for k in ("pune", "pmrda", "pmc", "pcmc", "sarthi", "midc", "crore", "कोटी", "पुणे")) else 1,
-                r.get("gr_date") or "",
-            ),
-        )[:pdf_budget]
-        for rec in pdf_targets:
+        pdf_budget = min(len(final_records), int(os.getenv("INGEST_PDF_BUDGET", str(len(final_records)))))
+        for rec in final_records[:pdf_budget]:
             if rec.get("pdf_bytes") is None and rec.get("source_url", "").lower().endswith(".pdf"):
-                pdf_bytes = self._download_pdf_bytes(rec["source_url"], rec["gr_code"], max_timeout=10)
-                if pdf_bytes:
+                try:
+                    pdf_bytes, resolved_url = safe_fetch_pdf_bytes(
+                        rec["source_url"],
+                        gr_code=rec["gr_code"],
+                        max_bytes=MAX_INGEST_PDF_BYTES,
+                        timeout=(3.5, 10.0),
+                    )
                     rec["pdf_bytes"] = pdf_bytes
+                    rec["source_url"] = resolved_url
                     rec["pdf_sha256"] = hashlib.sha256(pdf_bytes).hexdigest()
+                except Exception as exc:
+                    logger.debug("PDF download skipped for %s: %s", rec["gr_code"], exc)
 
-        return final_records, latest_cursor or (last_commit_hash or ""), None
-
-    def get_latest_commit_hash(self) -> Optional[str]:
-        sha, _, _ = self._get_repo_latest_sha(self.owner, self.repo, branch_hint=self.branch)
-        return sha
+        return final_records, latest_cursor or (last_commit_hash or ""), None, was_truncated
 
     def _get_repo_latest_sha(
         self,
@@ -762,6 +755,9 @@ class MahGRsGitHubSource(BaseIngestionSource):
                     continue
                 raw_code = str(entry.get("Unique Code") or entry.get("unique_code") or "").strip()
                 title = str(entry.get("Title") or entry.get("title") or "").strip()
+                title_mr = str(entry.get("Title_mr") or entry.get("title_mr") or "").strip()
+                if not title_mr and re.search(r"[\u0900-\u097F]", title):
+                    title_mr = title
                 dl_url = str(entry.get("Download") or entry.get("source_url") or "").strip()
                 if not raw_code and not title:
                     continue
@@ -787,9 +783,9 @@ class MahGRsGitHubSource(BaseIngestionSource):
                     "department_code": dept_code,
                     "department_name": dept_name,
                     "subject_en": title or f"Government Resolution {gr_code}",
-                    "subject_mr": "",
+                    "subject_mr": title_mr,
                     "raw_text_en": f"Department: {dept_name}\nGR Unique Code: {gr_code}\nDate: {gr_date}\nSubject: {title}",
-                    "raw_text_mr": "",
+                    "raw_text_mr": f"विभाग: {dept_name}\nविषय: {title_mr}" if title_mr else "",
                     "file_path": filename,
                     "source_url": source_url,
                     "pdf_bytes": None,
@@ -855,6 +851,9 @@ class MahGRsGitHubSource(BaseIngestionSource):
                             continue
                         raw_code = str(obj.get("unique_code") or obj.get("record_key") or "").strip()
                         title = str(obj.get("title_en") or obj.get("title") or "").strip()
+                        title_mr = str(obj.get("title_mr") or obj.get("title_marathi") or "").strip()
+                        if not title_mr and re.search(r"[\u0900-\u097F]", title):
+                            title_mr = title
                         if not raw_code and not title:
                             continue
                         gr_date = normalize_date_str(str(obj.get("gr_date") or obj.get("record_date") or raw_code))
@@ -873,7 +872,7 @@ class MahGRsGitHubSource(BaseIngestionSource):
                         dept_code, dept_name = resolve_dept_info(
                             str(obj.get("department_listed_en") or obj.get("department_listed") or dept_slug)
                         )
-                        if financial_only and not _matches_financial_signal(f"{dept_name} {title}"):
+                        if financial_only and not _matches_financial_signal(f"{dept_name} {title} {title_mr}"):
                             continue
                         src_url = str(obj.get("source_url_en") or obj.get("source_url") or "").strip()
                         if not src_url and re.fullmatch(r"\d{14,22}", gr_code):
@@ -884,13 +883,13 @@ class MahGRsGitHubSource(BaseIngestionSource):
                             "gr_date": gr_date,
                             "department_code": dept_code,
                             "department_name": dept_name,
-                            "subject_en": title or f"Government Resolution {gr_code}",
-                            "subject_mr": title if re.search(r"[\u0900-\u097F]", title) else "",
+                            "subject_en": title or title_mr or f"Government Resolution {gr_code}",
+                            "subject_mr": title_mr,
                             "raw_text_en": (
                                 f"Department: {dept_name}\nGR Unique Code: {gr_code}\n"
                                 f"Date: {gr_date}\nTitle: {title}"
                             ),
-                            "raw_text_mr": title if re.search(r"[\u0900-\u097F]", title) else "",
+                            "raw_text_mr": f"विभाग: {dept_name}\nदिनांक: {gr_date}\nविषय: {title_mr}" if title_mr else "",
                             "file_path": f"import/infos/{dept_slug}/urlinfos/{yr}.jsonl",
                             "source_url": src_url,
                             "pdf_bytes": None,
@@ -978,84 +977,3 @@ class MahGRsGitHubSource(BaseIngestionSource):
             "pdf_bytes": None,
             "pdf_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
         }
-
-    def _download_pdf_bytes(
-        self,
-        pdf_url: str,
-        gr_code: str = "",
-        max_timeout: int = 12,
-    ) -> Optional[bytes]:
-        """
-        Safely downloads raw PDF bytes (up to 15 MB) with SSL fallback for `.gov.in`
-        and Internet Archive mirror fallback for official Maharashtra GR codes.
-        """
-        candidate_urls: List[str] = []
-        if pdf_url:
-            candidate_urls.append(pdf_url)
-            if "gr.maharashtra.gov.in" in pdf_url and "/English/" in pdf_url:
-                candidate_urls.append(pdf_url.replace("/English/", "/Marathi/"))
-
-        code = gr_code if re.fullmatch(r"\d{14,22}", gr_code or "") else ""
-        if not code and pdf_url:
-            m = re.search(r"(?<!\d)(\d{14,22})(?!\d)", pdf_url)
-            if m:
-                code = m.group(1)
-        if code:
-            mirror_url = f"https://archive.org/download/in.gov.maharashtra.gr.{code}/{code}.pdf"
-            if mirror_url not in candidate_urls:
-                candidate_urls.append(mirror_url)
-
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-            ),
-            "Accept": "application/pdf,*/*",
-        }
-
-        for url in candidate_urls:
-            host = (urlparse(url).hostname or "").lower()
-            is_gov = host.endswith(".gov.in") or host == "gov.in"
-            verify_modes = [True, False] if is_gov else [True]
-            for verify_ssl in verify_modes:
-                try:
-                    resp = requests.get(
-                        url,
-                        headers=headers,
-                        timeout=(3.5, max_timeout),
-                        stream=True,
-                        verify=verify_ssl,
-                    )
-                    if resp.status_code != 200:
-                        resp.close()
-                        break
-                    cl = resp.headers.get("Content-Length")
-                    if cl and cl.isdigit() and int(cl) > MAX_INGEST_PDF_BYTES:
-                        resp.close()
-                        return None
-                    chunks: List[bytes] = []
-                    total = 0
-                    for chunk in resp.iter_content(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > MAX_INGEST_PDF_BYTES:
-                            resp.close()
-                            chunks = []
-                            break
-                        chunks.append(chunk)
-                    resp.close()
-                    data = b"".join(chunks)
-                    if data.startswith(b"%PDF"):
-                        return data
-                    break
-                except requests.exceptions.SSLError:
-                    if verify_ssl and is_gov:
-                        continue
-                    break
-                except Exception:
-                    break
-        return None
-
-
-LiveGRIngestionEngine = MahGRsGitHubSource

@@ -1,26 +1,26 @@
 ---
-description: Multi-user 24/7 Vercel (bom1 Mumbai) + Turso Cloud DB + GitHub Actions production rules for Kotak Mahindra Bank GBD Maharashtra Intelligence Monitor.
+description: Production rules for MahaGov GBD Pulse — Google Cloud Run (asia-south1 Mumbai) + Vercel (bom1) + Turso Cloud DB + GitHub Actions.
 ---
 
-# Cloud Production Rules: Maharashtra Government Business Intelligence Monitor (Kotak GBD)
+# Cloud Production Rules: Maharashtra Government Business Intelligence Monitor (Kotak GBD Workflow Prototype)
 
 ## 1. Product Owner Profile & Autonomous Cloud Delivery
-- The user is a non-technical banking stakeholder requiring a 24/7 shared cloud URL on Vercel for multiple Kotak GBD team members.
-- Handle Python/Node package resolution, Vite builds, FastAPI serverless routing, Turso cloud database schema migrations, and Vercel CLI configuration autonomously.
+- Non-technical banking stakeholder & hackathon reviewers requiring 24/7 shared cloud URLs on **Google Cloud Run (`asia-south1` Mumbai)** and **Vercel (`bom1` Mumbai)**.
+- Handle Python/Node package resolution, Vite builds, FastAPI routing, Turso cloud database schema migrations, container builds, and deployments autonomously.
 
-## 2. Decoupled Cloud Architecture (Vercel Web + Turso Shared DB + GitHub Worker)
-- **Web & API Hosting (Vercel `bom1` Mumbai)**: Consolidate the web backend into a Vercel-ready Python FastAPI ASGI entrypoint (`api/index.py`) alongside the compiled React Vite frontend (`dist/`), configured via `vercel.json` with `"regions": ["bom1"]`. Do NOT bundle Playwright/Chromium binaries into the Vercel serverless bundle (must stay well below Vercel's 500 MB Python limit).
-- **Shared 24/7 Cloud Database (Turso libSQL)**: Upgrade `database.py` to connect to `TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN` in production (falling back to local SQLite `data/maharashtra_gbd.db` only during offline local dev). Enforce unique `gr_code` constraints so multiple team members and scheduled runs share one source of truth without duplicates.
-- **Background Ingestion & 8:00 AM Email Worker (GitHub Actions)**: Run heavy Playwright `.gov.in` scraping + Orgpedia mirror fallback + batch Gemini PDF extraction + Resend HTML email dispatch inside `.github/workflows/daily_run.yml` writing directly to Turso. Wire `/api/sync-now` on Vercel to trigger `daily_run.yml` via GitHub's `workflow_dispatch` REST API (`GITHUB_WORKFLOW_TOKEN`) and report live run status from Turso's `run_history` table.
+## 2. Dual-Region Mumbai Cloud Architecture (Cloud Run + Vercel + Turso + GitHub Worker)
+- **Primary Unified Container (`asia-south1` Mumbai Cloud Run)**: Multi-stage `Dockerfile` running as non-root `appuser` (`UID 10001`), bundling compiled React 19 Vite SPA (`dist/`), FastAPI (`app.py` / `api/index.py`), and headless Playwright Chromium (`20 MB` direct PDF uploads + dual-mode Vertex AI `gemini-3.8-flash`).
+- **24/7 Serverless Mirror (`bom1` Mumbai Vercel)**: Lean FastAPI ASGI entrypoint (`api/index.py`) + static `dist/` (`vercel.json` pinned to `["bom1"]`, zero Playwright binary bloat, `<45s` bounded timeouts).
+- **Shared 24/7 Cloud Database (Turso libSQL via `turso_http.py`)**: Connects to `TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN` over HTTPS Hrana `/v2/pipeline` with interactive `baton` transaction atomicity (`BEGIN`/`COMMIT`/`ROLLBACK`), falling back to local SQLite WAL (`data/maharashtra_gbd.db`, gitignored) offline. Enforces unique `gr_code` constraints.
+- **08:00 AM IST Scheduled Worker (`.github/workflows/daily_run.yml`)**: Runs Tier 1 Playwright `.gov.in` scraping + Tier 2 Orgpedia mirror fallback + `gemini-3.8-flash` multimodal PDF extraction + schedule-gated Resend/SMTP morning email dispatch + Dead-Man failure alert (`sys.exit(1)` on error).
 
 ## 3. Multi-User Security & Data Integrity
-- **Team Access Gate**: Implement a clean Kotak-branded login gate requiring `TEAM_ACCESS_PASSCODE` (stored strictly in server environment variables) that issues an encrypted `HttpOnly` cookie before allowing access to any `/api/*` data, live PDF analysis, or manual sync triggers.
-- **Strict Live vs. Demo Quarantine**: Default `APP_MODE=production`. Never mix mock seed data into live Turso tables or morning email briefings; isolate demo data behind an explicit UI "Preview Demo Dataset" switch.
-- **Large Scanned PDF Handling**: Support both direct `.gov.in` PDF URL fetching and file uploads in `LiveAIAnalyzer` (configured for `VERCEL_SUPPORT_LARGE_REQUEST_BODY=1` plus client-side size guardrails).
+- **Frictionless Evaluation + Protected Live Mutations**: All 7 dashboard tabs, `Preview Demo Dataset`, and `Live AI Workbench` stay open for reviewers (protected by proxy-safe `_client_ip` sliding-window rate limits, `%PDF` magic-byte checks, and IP-pinned DNS-rebinding SSRF guards). Live `production` alert updates (`PATCH /api/intelligence/alerts/{id}`) and outbound `/api/send-email` require `TEAM_ACCESS_PASSCODE` via a signed `HttpOnly` cookie (`SESSION_SECRET` HMAC), failing closed (`503`) if unset and ignoring caller-supplied email recipient overrides.
+- **Strict Live vs. Demo Quarantine**: Default `APP_MODE=production`. Isolate showcase data strictly inside `demo_sandbox.db` behind the per-tab `Preview Demo Dataset` toggle (`X-Kotak-Data-Mode: demo`).
 
 ## 4. Banking-Grade Marathi Multimodal Extraction
-- Use `google-genai` with an explicit versioned Gemini model ID server-side, sending raw `application/pdf` bytes directly to Gemini to parse Devanagari tables, scans, and digits accurately.
-- Enforce Pydantic schemas separating `total_scheme_outlay_crores` from `current_sanctioned_release_crores`, flagging `Shuddhipatrak` corrigendums, recording verbatim quote + page number proof, tagging Pune entities (PMC, PCMC, PMRDA, SARTHI Pune, ZP Pune, MahaMetro Pune, Pune MIDCs), and combining GAD GRs with Google Search-grounded IAS transfer tracking.
+- Send raw `application/pdf` bytes directly to `gemini-3.8-flash` (`google-genai` SDK, Vertex AI + API-key dual mode) to parse Devanagari tables, stamps, and numerals (`1 Cr = 100 Lakh`).
+- Enforce Pydantic + deterministic banking guardrails: separate `total_scheme_outlay_crores` from `current_sanctioned_release_crores`; clamp `Corrigendum (Shuddhipatrak)`, `Policy Circular`, treasury re-appropriations/surrenders, `IAS/Officer Transfer`, and pre-approval `विकास कामांची निवड` work-selection GRs (without `निधी वितरित`) to `₹0.00 Cr` immediate release; record verbatim financial proof + page number; disambiguate Pune MIDCs from municipal councils; and verify 14-day IAS transfers via per-officer `grounding_supports` URLs.
 
 ## 5. Verification Standard
-- Test locally and via `/browser` across login gate, all 7 dashboard tabs, PDF URL/file analysis, and HTML email rendering before running Vercel deployment checks.
+- Verify `14/14` `pytest` tests, `npm run lint`, `npm run build`, and desktop (`1280px`) + mobile (`375px`) browser flows across all 7 tabs before final sign-off.

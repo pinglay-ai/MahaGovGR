@@ -17,7 +17,6 @@ const EMPTY_PUNE_DATA: PuneWatchResponse = {
 
 function inferKotakPitch(agency: PuneTargetAgency): string {
   if (agency.product_target) return agency.product_target;
-  if (agency.productTarget) return agency.productTarget;
   if (agency.focus) return agency.focus;
 
   const key = `${agency.code || ""} ${agency.name || ""}`.toUpperCase();
@@ -131,15 +130,11 @@ export const PuneWatch: React.FC<PuneWatchProps> = ({ grs, demoMode, onSelectGR,
               const leadCr = Number(
                 agency.lead_amount_cr ?? agency.total_fund_flow_cr ?? 0
               );
-              const formattedLead =
-                typeof agency.leadAmount === "string"
-                  ? agency.leadAmount
-                  : `₹${leadCr.toFixed(1)} Cr`;
+              const formattedLead = `₹${leadCr.toFixed(1)} Cr`;
               const agencyType =
                 agency.type || agency.agency_type || "Government Implementing Agency";
               const contactLabel =
                 agency.contact_target ||
-                agency.contactTarget ||
                 (agency.district
                   ? `Chief Executive / Finance Officer (${agency.district})`
                   : "Chief Accounts & Finance Officer");
@@ -231,8 +226,16 @@ export const PuneWatch: React.FC<PuneWatchProps> = ({ grs, demoMode, onSelectGR,
               return (
                 <div
                   key={gr.id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => onSelectGR(gr.id)}
-                  className="bg-slate-50 hover:bg-emerald-50/40 border border-slate-200 hover:border-emerald-300 rounded-xl p-4 transition-all cursor-pointer space-y-2"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectGR(gr.id);
+                    }
+                  }}
+                  className="bg-slate-50 hover:bg-emerald-50/40 border border-slate-200 hover:border-emerald-300 rounded-xl p-4 transition-all cursor-pointer space-y-2 focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
                 >
                   <div className="flex justify-between items-center">
                     <span className="text-[10px] font-extrabold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded">

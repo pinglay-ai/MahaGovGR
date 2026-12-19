@@ -1,281 +1,34 @@
 # ==============================================================================
-# Maharashtra Government Business Intelligence Monitor - Configuration
-# Tailored for Kotak Mahindra Bank - Government Business Division (GBD)
+# Maharashtra Government Business Intelligence Monitor - Lean Runtime Config
 # ==============================================================================
 
-app:
-  name: "Maharashtra Government Business Intelligence Monitor"
-  version: "2.0.0"
-  target_bank: "Kotak Mahindra Bank"
-  division: "Government Business Division (GBD)"
-  focus_region: "Pune & Western Maharashtra"
-  default_database_uri: "sqlite:///data/maharashtra_gbd.db"
-
-# ------------------------------------------------------------------------------
-# Data Ingestion Configuration (3-Tier Live Waterfall)
-# ------------------------------------------------------------------------------
 ingestion:
   gov_portal:
-    enabled: true
     url: "https://gr.maharashtra.gov.in/1145/Government-Resolutions"
-    max_pdf_mb: 15
   primary_source:
-    name: "mahGRs"
     repo_owner: "orgpedia"
     repo_name: "mahGRs"
     live_index_repo: "mahgetNewGRs3"
-    github_url: "https://github.com/orgpedia/mahGRs"
-    api_url: "https://api.github.com/repos/orgpedia/mahGRs"
     branch: "main"
-    data_path_en: "GRs"
-    data_path_mr: "GRs"
     batch_size: 25
-    rate_limit_pause_sec: 0.5
-  secondary_sources:
-    finance_dept:
-      enabled: true
-      base_url: "https://finance.maharashtra.gov.in"
-    mahaias:
-      enabled: true
-      base_url: "https://mahaias.gov.in"
 
-# ------------------------------------------------------------------------------
-# AI Extraction (Google Gemini Multimodal PDF & Grounded Search)
-# ------------------------------------------------------------------------------
 ai:
   model: "gemini-3.8-flash"
   fallback_model: "gemini-3.5-flash-lite"
-  temperature: 0.1
-  top_p: 0.95
   timeout_ms: 45000
-  max_retries: 2
-  retry_backoff_sec: 2
-  system_instruction: >
-    You are an elite financial intelligence analyst for Kotak Mahindra Bank Government Business Division (GBD).
-    Parse Maharashtra Government Resolutions (GRs) — including scanned Marathi Devanagari tables, stamps,
-    and bilingual PDFs — to separate total multi-year scheme outlay from current sanctioned tranche releases,
-    flag Shuddhipatrak corrigendums as zero new release, extract verbatim financial proof with page numbers,
-    tag Pune regional agencies, map Kotak GBD banking products, and identify IAS officer transfers.
 
-# ------------------------------------------------------------------------------
-# Kotak GBD Product Catalog
-# ------------------------------------------------------------------------------
-kotak_gbd_products:
-  - "SNA-SPARSH"
-  - "Single Nodal Account"
-  - "CNA"
-  - "Escrow/SPV"
-  - "CASA Float"
-  - "DBT Mandate"
-  - "Signatory Transition"
-
-# ------------------------------------------------------------------------------
-# Scoring Engines
-# ------------------------------------------------------------------------------
-scoring:
-  fund_flow:
-    weights:
-      financial_magnitude: 0.30
-      event_type: 0.25
-      newness: 0.15
-      reach: 0.15
-      banking_relevance: 0.15
-    magnitude_bands:
-      less_than_1_cr: 2
-      1_to_10_cr: 5
-      10_to_50_cr: 10
-      50_to_100_cr: 15
-      100_to_500_cr: 22
-      500_to_1000_cr: 27
-      greater_than_1000_cr: 30
-    event_type_scores:
-      announcement: 5
-      budget_provision: 10
-      allocation: 15
-      additional_allocation: 16
-      supplementary_allocation: 17
-      administrative_approval: 18
-      sanction: 20
-      fund_release: 25
-      disbursement: 25
-      reimbursement: 22
-      grant: 20
-      subsidy: 20
-      incentive: 18
-      loan_support: 22
-      capex: 24
-      opex: 18
-
-  banking_opportunity:
-    weights:
-      fund_size: 0.25
-      flow_probability: 0.20
-      implementing_entities: 0.15
-      geographic_reach: 0.15
-      beneficiary_volume: 0.10
-      relationships: 0.10
-      strategic_importance: 0.05
-
-  pune_relevance:
-    direct_allocation: 100
-    pune_implementing_agency: 90
-    district_included: 80
-    division_included: 70
-    multi_district: 50
-    statewide: 30
-    none: 0
-    pune_entities:
-      - "PMC"
-      - "PCMC"
-      - "PMRDA"
-      - "MahaMetro Pune"
-      - "SARTHI Pune"
-      - "ZP Pune"
-      - "Pune Smart City"
-      - "MIDC Hinjawadi"
-      - "MIDC Chakan"
-      - "MIDC Ranjangaon"
-      - "MIDC Talegaon"
-    pune_agencies:
-      - "PMC"
-      - "Pune Municipal Corporation"
-      - "PCMC"
-      - "Pimpri Chinchwad Municipal Corporation"
-      - "PMRDA"
-      - "Pune Metropolitan Region Development Authority"
-      - "ZP Pune"
-      - "Pune Zilla Parishad"
-      - "Pune ZP"
-      - "SARTHI Pune"
-      - "MahaMetro Pune"
-      - "Maha-Metro Pune"
-      - "Pune Smart City"
-      - "Smart City Pune"
-      - "MIDC Hinjawadi"
-      - "MIDC Chakan"
-      - "MIDC Ranjangaon"
-      - "MIDC Talegaon"
-      - "Collectorate Pune"
-      - "Pune Collector"
-      - "Pune Police Commissionerate"
-      - "Baramati Municipal Council"
-      - "Sassoon General Hospital"
-      - "Savitribai Phule Pune University"
-      - "COEP Tech University"
-    pune_keywords:
-      - "pune"
-      - "pmc"
-      - "pcmc"
-      - "pmrda"
-      - "sarthi"
-      - "mahametro"
-      - "zp pune"
-      - "hinjawadi"
-      - "hinjewadi"
-      - "chakan"
-      - "ranjangaon"
-      - "talegaon"
-      - "pimprichinchwad"
-      - "pimpri"
-      - "chinchwad"
-      - "baramati"
-      - "haveli"
-      - "mulshi"
-      - "maval"
-      - "khed"
-      - "shirur"
-      - "junnar"
-      - "ambegaon"
-      - "bhor"
-      - "velhe"
-      - "purandar"
-      - "indapur"
-      - "daund"
-
-  department:
-    weights:
-      current_year_allocation: 0.40
-      yoy_growth: 0.20
-      recent_releases: 0.15
-      active_schemes: 0.10
-      reach: 0.10
-      pune_relevance: 0.05
-
-  officer_priority:
-    weights:
-      pune_connection: 0.30
-      new_dept_fund_flow: 0.40
-      position_influence: 0.20
-      significance: 0.10
-
-# ------------------------------------------------------------------------------
-# Alert Triggers & Action Thresholds
-# ------------------------------------------------------------------------------
 alerts:
   thresholds:
     red_min_fund_release_cr: 50.0
     red_new_scheme_min_cr: 10.0
-    red_pune_min_score: 80
-    red_officer_fund_flow_cr: 100.0
     orange_min_fund_release_cr: 10.0
-    orange_pune_min_score: 50
     yellow_min_fund_release_cr: 1.0
-  levels:
-    RED:
-      label: "Act Today"
-      description: "Immediate action required by Kotak RM/Zonal Head within 24 hours."
-      color: "#DC2626"
-    ORANGE:
-      label: "High Priority"
-      description: "High commercial viability; initiate outreach within 48-72 hours."
-      color: "#EA580C"
-    YELLOW:
-      label: "Monitoring"
-      description: "Pipeline opportunity to track during budget cycle."
-      color: "#CA8A04"
-    GREEN:
-      label: "Informational"
-      description: "Standard administrative or policy update."
-      color: "#16A34A"
 
-# ------------------------------------------------------------------------------
-# Banking Product Opportunity Mapping for Kotak Mahindra Bank GBD
-# ------------------------------------------------------------------------------
 banking_products:
-  products:
-    - "SNA-SPARSH"
-    - "Single Nodal Account"
-    - "CNA"
-    - "Escrow/SPV"
-    - "CASA Float"
-    - "DBT Mandate"
-    - "Signatory Transition"
-  schemes:
-    - product: "SNA-SPARSH"
-      trigger: "Centrally Sponsored Schemes linked to RBI e-Kuber / PFMS JIT"
-    - product: "Single Nodal Account"
-      trigger: "State scheme nodal agency accounts with dedicated drawing limits"
-    - product: "CNA"
-      trigger: "Central sector scheme allocations through Central Nodal Agencies"
-    - product: "DBT Mandate"
-      trigger: "Subsidies, scholarships (SARTHI), farmer payouts with high beneficiary volume"
-    - product: "Escrow/SPV"
-      trigger: "Infrastructure capex, land acquisition, PMRDA/MahaMetro/MIDC SPVs"
-  agencies:
-    - product: "CASA Float"
-      trigger: "PMC, PCMC, ZP Pune, DDO institutional current accounts and tax collection CMS"
-    - product: "Signatory Transition"
-      trigger: "IAS / Municipal Commissioner / Collector / ZP CEO transfers and new postings"
-
-# ------------------------------------------------------------------------------
-# Email & Notification Settings
-# ------------------------------------------------------------------------------
-email:
-  schedule: "08:00 AM IST (Daily Automated Dispatch)"
-  default_recipient: "gbd-alerts@example.com"
-  subject_template: "[Maharashtra Gov Intel] {date} — RED {red_count} | ₹{total_cr:.1f} Cr | Pune ₹{pune_cr:.1f} Cr"
-  sender_name: "Kotak GBD Intelligence Bot"
-  smtp:
-    host: "smtp.office365.com"
-    port: 587
-    use_tls: true
+  SNA-SPARSH: "Centrally Sponsored Schemes (CSS) linked to RBI e-Kuber / PFMS JIT mandates"
+  Single Nodal Account: "Maharashtra State Sector Schemes with dedicated nodal bank drawing accounts"
+  CNA: "Central Sector Schemes routed via Central Nodal Agencies"
+  Escrow/SPV: "Ring Road, Metro, MIDC, UIDF, NHB, Smart City SPV capex & land compensation escrow"
+  DBT Mandate: "Scholarships (SARTHI/BARTI/MAHAJYOTI), farmer & citizen direct benefit transfers"
+  CASA Float: "Municipal corporations (PMC/PCMC), PWD/WRD divisions & institutional collection float"
+  Signatory Transition: "Senior IAS Commissioner, District Collector, ZP CEO & Secretary postings"

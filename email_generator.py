@@ -24,7 +24,9 @@ import html as html_lib
 import json
 import logging
 import os
+import re
 import smtplib
+import sys
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Any, Dict, List, Optional, Union
@@ -32,15 +34,19 @@ from typing import Any, Dict, List, Optional, Union
 import requests
 from dotenv import load_dotenv
 
+from ai_extractor import GRExtractor
 from database import (
     Alert,
     DailyRun,
     Department,
+    FinancialEvent,
     GRDocument,
     Officer,
     OfficerMovement,
+    compute_gr_financials,
     get_session,
     init_db,
+    is_actionable_senior_officer,
     is_gr_emailed_in_ledger,
     record_ledger_run,
 )
@@ -57,6 +63,16 @@ SEVERITY_RANK = {"RED": 0, "ORANGE": 1, "YELLOW": 2, "GREEN": 3}
 
 def _utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def _safe_http_url(raw_url: Optional[str], fallback_gr_code: str = "") -> str:
+    cleaned = (raw_url or "").strip()
+    if cleaned.startswith(("https://", "http://")):
+        return cleaned
+    code = (fallback_gr_code or "").strip()
+    if re.fullmatch(r"\d{14,22}", code):
+        return f"https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/{code}.pdf"
+    return "https://gr.maharashtra.gov.in/1145/Government-Resolutions"
 
 
 class IntelligenceEmailGenerator:
@@ -176,37 +192,45 @@ class IntelligenceEmailGenerator:
         red_alerts = [a for a in alerts if a.level == "RED"]
         orange_alerts = [a for a in alerts if a.level == "ORANGE"]
 
-        def _rel_cr(g: GRDocument) -> float:
-            doc_t = (getattr(g, "document_type", None) or "").lower()
-            if any(k in doc_t for k in ("corrigendum", "shuddhipatrak", "policy circular", "transfer")):
-                return 0.0
-            rel = getattr(g, "current_sanctioned_release_crores", None)
-            return float(rel if (rel is not None and float(rel) > 0) else (g.total_amount_cr or 0.0))
+        events_by_gr: Dict[int, List[FinancialEvent]] = {}
+        if gr_docs:
+            gr_doc_ids = [g.id for g in gr_docs if g.id is not None]
+            if gr_doc_ids:
+                for ev in session.query(FinancialEvent).filter(FinancialEvent.gr_document_id.in_(gr_doc_ids)).all():
+                    events_by_gr.setdefault(ev.gr_document_id, []).append(ev)
 
-        def _is_pune_gr_doc(g: GRDocument) -> bool:
-            if (g.pune_relevance_score or 0) >= 70:
-                return True
-            raw_tags = getattr(g, "pune_region_match", None) or ""
-            if isinstance(raw_tags, list):
-                return any(str(x).strip() for x in raw_tags)
-            txt = str(raw_tags).strip()
-            if txt.startswith("["):
-                try:
-                    parsed = json.loads(txt)
-                    return isinstance(parsed, list) and any(str(x).strip() for x in parsed)
-                except Exception:
-                    return False
-            return bool(txt)
+        total_cr = 0.0
+        pune_cr = 0.0
+        for g in gr_docs:
+            rel_cr, _, _, pune_rel_cr = compute_gr_financials(g, events_by_gr.get(g.id))
+            total_cr += rel_cr
+            pune_cr += pune_rel_cr
 
-        total_cr = sum(_rel_cr(g) for g in gr_docs)
-        pune_cr = sum(_rel_cr(g) for g in gr_docs if _is_pune_gr_doc(g))
-
-        movements = (
+        raw_movements = (
             session.query(OfficerMovement)
             .order_by(OfficerMovement.transfer_date.desc(), OfficerMovement.officer_priority_score.desc())
-            .limit(8)
+            .limit(20)
             .all()
         )
+        if self.mode == "production":
+            movements = [
+                m
+                for m in raw_movements
+                if is_actionable_senior_officer(
+                    (officer_map.get(m.officer_id).cadre if m.officer_id in officer_map else "IAS"),
+                    m.new_designation,
+                    transfer_date=m.transfer_date,
+                )
+            ][:8]
+        else:
+            movements = raw_movements[:8]
+
+        distinct_dates = {
+            g.gr_date.isoformat() if hasattr(g.gr_date, "isoformat") else str(g.gr_date)
+            for g in gr_docs
+            if getattr(g, "gr_date", None)
+        }
+        is_rolling_digest = bool(include_already_emailed and len(distinct_dates) > 1)
 
         subject = (
             f"[Maharashtra Gov Intel] {date.strftime('%Y-%m-%d')} — "
@@ -225,6 +249,7 @@ class IntelligenceEmailGenerator:
             officer_map=officer_map,
             total_cr=total_cr,
             pune_cr=pune_cr,
+            is_rolling_digest=is_rolling_digest,
         )
 
         text_content = self._build_plain_text_email(
@@ -285,18 +310,27 @@ class IntelligenceEmailGenerator:
         officer_map: Dict[int, Officer],
         total_cr: float,
         pune_cr: float,
+        is_rolling_digest: bool = False,
     ) -> str:
         esc = html_lib.escape
+        active_model = GRExtractor.configured_model_name()
+        header_sub = (
+            "Cumulative Multi-Day Intelligence Digest &bull; Verified Sanctioned Releases"
+            if is_rolling_digest
+            else "Automated 08:00 AM IST Briefing &bull; Verified Sanctioned Releases"
+        )
 
         exec_rows = ""
         for i, a in enumerate(red_alerts[:5], start=1):
             gr_item = gr_map.get(a.gr_document_id) if a.gr_document_id else None
             gr_number = gr_item.gr_number if gr_item else "GR-MH"
-            gr_url = (
-                gr_item.source_url
-                if (gr_item and gr_item.source_url)
-                else f"https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/{gr_number}.pdf"
+            gr_code = (getattr(gr_item, "gr_code", None) or "") if gr_item else ""
+            gr_date_lbl = (
+                gr_item.gr_date.isoformat()
+                if (gr_item and hasattr(gr_item.gr_date, "isoformat"))
+                else ""
             )
+            gr_url = _safe_http_url(gr_item.source_url if gr_item else None, fallback_gr_code=gr_code)
             dept = dept_map.get(gr_item.department_id) if gr_item else None
             dept_name = dept.name_en if dept else "Government of Maharashtra"
             product = (
@@ -315,7 +349,7 @@ class IntelligenceEmailGenerator:
                         <a href="{esc(gr_url)}" target="_blank" style="display: inline-block; background-color: #DC2626; color: #FFFFFF; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 3px; text-decoration: none; margin-right: 6px;">
                             📄 {esc(gr_number)} ↗
                         </a>
-                        <span style="font-size: 11px; color: #6B7280; font-weight: 600;">{esc(dept_name)}</span>
+                        <span style="font-size: 11px; color: #6B7280; font-weight: 600;">{esc(dept_name)}{f' &bull; {esc(gr_date_lbl)}' if gr_date_lbl else ''}</span>
                     </div>
                     <div style="font-weight: 700; font-size: 13px; color: #111827; line-height: 1.4; margin-bottom: 4px;">
                         {esc((a.title or '').replace('🚨 ', ''))}
@@ -339,11 +373,8 @@ class IntelligenceEmailGenerator:
         for a in red_alerts:
             gr_item = gr_map.get(a.gr_document_id) if a.gr_document_id else None
             gr_number = gr_item.gr_number if gr_item else "GR-MH"
-            gr_url = (
-                gr_item.source_url
-                if (gr_item and gr_item.source_url)
-                else f"https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/{gr_number}.pdf"
-            )
+            gr_code = (getattr(gr_item, "gr_code", None) or "") if gr_item else ""
+            gr_url = _safe_http_url(gr_item.source_url if gr_item else None, fallback_gr_code=gr_code)
             fact = (gr_item.reasoning_fact if gr_item and gr_item.reasoning_fact else a.summary) or ""
             inference = (
                 gr_item.reasoning_inference
@@ -396,11 +427,12 @@ class IntelligenceEmailGenerator:
             """
 
         pune_rows = ""
-        pune_grs = [g for g in gr_docs if (g.pune_relevance_score or 0) >= 70]
+        pune_grs = [g for g in gr_docs if compute_gr_financials(g)[2]]
         for g in pune_grs:
-            gr_url = g.source_url or f"https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/{g.gr_number}.pdf"
+            gr_url = _safe_http_url(g.source_url, fallback_gr_code=getattr(g, "gr_code", "") or "")
             dept = dept_map.get(g.department_id)
-            rel_val = float(getattr(g, "current_sanctioned_release_crores", None) or g.total_amount_cr or 0.0)
+            rel_val = compute_gr_financials(g)[0]
+            gr_date_lbl = g.gr_date.isoformat() if hasattr(g.gr_date, "isoformat") else str(g.gr_date or "")
             prod = getattr(g, "kotak_gbd_product", None) or "Escrow/SPV"
             pune_rows += f"""
             <tr style="border-bottom: 1px solid #E5E7EB;">
@@ -411,7 +443,7 @@ class IntelligenceEmailGenerator:
                             GR #{esc(g.gr_number)} ↗
                         </a>
                         <span style="font-size: 11px; color: #1E40AF; font-weight: 700; margin-left: 6px;">[{esc(prod)}]</span>
-                        <span style="font-size: 11px; color: #6B7280; margin-left: 4px;">{esc(dept.name_en if dept else 'State Dept')}</span>
+                        <span style="font-size: 11px; color: #6B7280; margin-left: 4px;">{esc(dept.name_en if dept else 'State Dept')}{f' &bull; {esc(gr_date_lbl)}' if gr_date_lbl else ''}</span>
                     </div>
                     <div style="font-weight: 600; font-size: 13px; color: #111827;">{esc(g.subject_en or '')}</div>
                 </td>
@@ -427,7 +459,8 @@ class IntelligenceEmailGenerator:
         for m in movements:
             off = officer_map.get(m.officer_id) or getattr(m, "officer", None)
             off_name = off.name if off else "IAS Officer"
-            src_url = getattr(m, "source_url", None) or ""
+            src_raw = getattr(m, "source_url", None) or ""
+            src_url = src_raw if src_raw.startswith(("https://", "http://")) else ""
             src_type = getattr(m, "source_type", None) or "GAD_GR"
             link_html = (
                 f'<br/><a href="{esc(src_url)}" target="_blank" style="font-size: 11px; color: #2563EB; font-weight: 700; text-decoration: underline;">Verified Order ({esc(src_type)}) ↗</a>'
@@ -467,7 +500,7 @@ class IntelligenceEmailGenerator:
                         Maharashtra Government Intelligence Briefing
                     </h1>
                     <div style="font-size: 12px; opacity: 0.9; margin-top: 3px;">
-                        Automated 08:00 AM IST Briefing &bull; Verified Sanctioned Releases
+                        {header_sub}
                     </div>
                 </div>
                 <div style="text-align: right; font-size: 12px; background: rgba(0,0,0,0.18); padding: 8px 12px; border-radius: 6px;">
@@ -560,8 +593,9 @@ class IntelligenceEmailGenerator:
         </div>
 
         <div style="background: #F8FAFC; border-top: 1px solid #E2E8F0; padding: 14px 28px; font-size: 11px; color: #64748B; text-align: center;">
-            <strong>Kotak Mahindra Bank &bull; Government Business Division Confidential</strong><br/>
-            Sources: gr.maharashtra.gov.in &amp; Orgpedia Live Archive &bull; Extracted via Gemini 2.5 Flash Multimodal
+            <strong>Kotak Mahindra Bank &bull; Government Business Division Workflow Prototype</strong><br/>
+            Sources: gr.maharashtra.gov.in &amp; Orgpedia Live Archive &bull; Extracted via Google {esc(active_model)} Multimodal<br/>
+            <span style="font-size: 10px; color: #94A3B8;">Independent open-source prototype built on public Government of Maharashtra resolutions; not affiliated with or endorsed by Kotak Mahindra Bank Ltd.</span>
         </div>
     </div>
 </body>
@@ -605,11 +639,8 @@ class IntelligenceEmailGenerator:
         for a in red_alerts:
             gr_item = gr_map.get(a.gr_document_id) if a.gr_document_id else None
             gr_no = gr_item.gr_number if gr_item else "GR-MH"
-            gr_url = (
-                gr_item.source_url
-                if (gr_item and gr_item.source_url)
-                else f"https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/{gr_no}.pdf"
-            )
+            gr_code = (getattr(gr_item, "gr_code", None) or "") if gr_item else ""
+            gr_url = _safe_http_url(gr_item.source_url if gr_item else None, fallback_gr_code=gr_code)
             product = (
                 (getattr(gr_item, "kotak_gbd_product", None) if gr_item else None)
                 or a.recommended_banking_product
@@ -633,12 +664,12 @@ class IntelligenceEmailGenerator:
                 "-" * 80,
             ]
         )
-        pune_grs = [g for g in gr_docs if (g.pune_relevance_score or 0) >= 70]
+        pune_grs = [g for g in gr_docs if compute_gr_financials(g)[2]]
         if not pune_grs:
             lines.append("No new Pune regional releases in this run.")
         for g in pune_grs:
             dept = dept_map.get(g.department_id)
-            rel_val = float(getattr(g, "current_sanctioned_release_crores", None) or g.total_amount_cr or 0.0)
+            rel_val = compute_gr_financials(g)[0]
             prod = getattr(g, "kotak_gbd_product", None) or "Escrow/SPV"
             lines.append(
                 f"\n* ₹{rel_val:.2f} Cr | GR No: {g.gr_number} | Product: {prod} | Dept: {dept.name_en if dept else 'State'}"
@@ -664,7 +695,9 @@ class IntelligenceEmailGenerator:
             lines.append(f"  Department: {m.new_department} | Action: {m.action_recommended}")
             lines.append(f"  Source URL: {src_url}")
 
-        lines.append("\n---\nKotak Mahindra Bank Government Business Division Confidential")
+        lines.append(
+            "\n---\nIndependent open-source GBD workflow prototype built on public Maharashtra GRs; not affiliated with Kotak Mahindra Bank Ltd."
+        )
         return "\n".join(lines)
 
     # ==========================================================================
@@ -971,6 +1004,9 @@ def _main() -> None:
 
     result = generator.send_email(only_unemailed=True)
     print(json.dumps(result, indent=2))
+    has_live_transport = bool((os.getenv("RESEND_API_KEY") or "").strip() or (os.getenv("SMTP_HOST") or "").strip())
+    if has_live_transport and not result.get("sent") and not result.get("skipped"):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

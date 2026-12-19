@@ -349,6 +349,15 @@ def _raise_for_hrana_error(err_obj: Mapping[str, Any]) -> None:
 # PEP 249 Connection & Cursor
 # ------------------------------------------------------------------------------
 
+def _is_dml_sql(sql: str) -> bool:
+    cleaned = sql.lstrip()
+    while cleaned.startswith("--"):
+        nl = cleaned.find("\n")
+        cleaned = cleaned[nl + 1 :].lstrip() if nl != -1 else ""
+    first_tok = cleaned.split(None, 1)[0].upper() if cleaned else ""
+    return first_tok in ("INSERT", "UPDATE", "DELETE", "REPLACE")
+
+
 class TursoCursor:
     """DBAPI 2.0 Cursor backed by Turso Hrana `/v2/pipeline`."""
 
@@ -366,23 +375,44 @@ class TursoCursor:
         if self._closed or self.connection._closed:
             raise ProgrammingError("Cursor or parent connection is closed")
 
+    def _reset_result(self) -> None:
+        self.description = None
+        self.rowcount = 0
+        self._rows = []
+        self._pos = 0
+
     def execute(self, operation: str, parameters: Any = None) -> TursoCursor:
         self._check_open()
         sql_stripped = operation.strip()
         upper_kw = sql_stripped.rstrip(";").strip().upper()
 
-        # Stateless HTTP pipeline auto-commits each request; treat explicit
-        # transaction control keywords as clean no-ops.
-        if upper_kw in ("BEGIN", "BEGIN TRANSACTION", "BEGIN IMMEDIATE", "COMMIT", "END", "ROLLBACK"):
-            self.description = None
-            self.rowcount = 0
-            self._rows = []
-            self._pos = 0
+        if upper_kw in ("BEGIN", "BEGIN TRANSACTION", "BEGIN IMMEDIATE", "BEGIN DEFERRED", "BEGIN EXCLUSIVE"):
+            self.connection.begin(upper_kw)
+            self._reset_result()
+            return self
+        if upper_kw in ("COMMIT", "END", "END TRANSACTION"):
+            self.connection.commit()
+            self._reset_result()
+            return self
+        if upper_kw == "ROLLBACK":
+            self.connection.rollback()
+            self._reset_result()
             return self
 
         stmt = build_hrana_stmt(operation, parameters)
-        results = self.connection.execute_pipeline([{"type": "execute", "stmt": stmt}])
-        exec_res = results[0]
+        if self.connection.transactional and not self.connection._in_tx and _is_dml_sql(sql_stripped):
+            self.connection._in_tx = True
+            results = self.connection.execute_pipeline(
+                [{"type": "execute", "stmt": {"sql": "BEGIN"}}, {"type": "execute", "stmt": stmt}],
+                close_stream=False,
+            )
+            exec_res = results[-1]
+        else:
+            results = self.connection.execute_pipeline(
+                [{"type": "execute", "stmt": stmt}],
+                close_stream=not self.connection._in_tx,
+            )
+            exec_res = results[0]
 
         cols = exec_res.get("cols") or []
         raw_rows = exec_res.get("rows") or []
@@ -422,7 +452,17 @@ class TursoCursor:
             {"type": "execute", "stmt": build_hrana_stmt(operation, params)}
             for params in params_list
         ]
-        results = self.connection.execute_pipeline(requests_batch)
+        if self.connection.transactional and not self.connection._in_tx and _is_dml_sql(operation):
+            self.connection._in_tx = True
+            results = self.connection.execute_pipeline(
+                [{"type": "execute", "stmt": {"sql": "BEGIN"}}, *requests_batch],
+                close_stream=False,
+            )[1:]
+        else:
+            results = self.connection.execute_pipeline(
+                requests_batch,
+                close_stream=not self.connection._in_tx,
+            )
 
         total_affected = 0
         last_id: Optional[int] = None
@@ -509,6 +549,7 @@ class TursoConnection:
         timeout: float = 20.0,
         scheme: Optional[str] = None,
         transport: Optional[Callable[[str, Dict[str, str], Dict[str, Any], float], Dict[str, Any]]] = None,
+        transactional: bool = False,
     ) -> None:
         endpoint, inline_token = resolve_pipeline_endpoint(url, scheme_override=scheme)
         self.endpoint_url = endpoint
@@ -520,12 +561,26 @@ class TursoConnection:
         self.timeout = float(timeout)
         self._transport = transport or _http_post_json
         self._closed = False
-        self.isolation_level: Optional[str] = None
+        self.transactional = bool(transactional)
+        self.isolation_level: Optional[str] = "" if self.transactional else None
+        self._in_tx = False
+        self._baton: Optional[str] = None
+        self._stream_url: Optional[str] = None
 
-    def execute_pipeline(self, step_requests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _clear_tx_state(self) -> None:
+        self._in_tx = False
+        self._baton = None
+        self._stream_url = None
+
+    def execute_pipeline(
+        self,
+        step_requests: List[Dict[str, Any]],
+        close_stream: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
         if self._closed:
             raise ProgrammingError("Cannot execute on a closed TursoConnection")
 
+        should_close = (not self._in_tx) if close_stream is None else bool(close_stream)
         headers: Dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -534,10 +589,30 @@ class TursoConnection:
             headers["Authorization"] = f"Bearer {self.auth_token}"
 
         payload: Dict[str, Any] = {
-            "requests": [*step_requests, {"type": "close"}],
+            "requests": [*step_requests, {"type": "close"}] if should_close else list(step_requests),
         }
+        if self._baton:
+            payload["baton"] = self._baton
 
-        response_data = self._transport(self.endpoint_url, headers, payload, self.timeout)
+        target_url = self._stream_url or self.endpoint_url
+        try:
+            response_data = self._transport(target_url, headers, payload, self.timeout)
+        except Exception:
+            if should_close:
+                self._clear_tx_state()
+            raise
+
+        if should_close:
+            self._clear_tx_state()
+        else:
+            new_baton = response_data.get("baton")
+            self._baton = str(new_baton) if new_baton else None
+            base_url = response_data.get("base_url")
+            if base_url:
+                self._stream_url = resolve_pipeline_endpoint(str(base_url))[0]
+            if not self._baton:
+                self._in_tx = False
+
         raw_results = response_data.get("results")
         if not isinstance(raw_results, list):
             if "error" in response_data and isinstance(response_data["error"], Mapping):
@@ -558,6 +633,14 @@ class TursoConnection:
 
         return parsed_exec_results
 
+    def begin(self, begin_sql: str = "BEGIN") -> None:
+        if self._closed:
+            raise ProgrammingError("Connection is closed")
+        if self._in_tx:
+            return
+        self._in_tx = True
+        self.execute_pipeline([{"type": "execute", "stmt": {"sql": begin_sql}}], close_stream=False)
+
     def cursor(self) -> TursoCursor:
         if self._closed:
             raise ProgrammingError("Connection is closed")
@@ -571,12 +654,21 @@ class TursoConnection:
     def commit(self) -> None:
         if self._closed:
             raise ProgrammingError("Connection is closed")
+        if self._in_tx:
+            self.execute_pipeline([{"type": "execute", "stmt": {"sql": "COMMIT"}}], close_stream=True)
 
     def rollback(self) -> None:
         if self._closed:
             raise ProgrammingError("Connection is closed")
+        if self._in_tx:
+            try:
+                self.execute_pipeline([{"type": "execute", "stmt": {"sql": "ROLLBACK"}}], close_stream=True)
+            except Exception:
+                self._clear_tx_state()
 
     def close(self) -> None:
+        if not self._closed and self._in_tx:
+            self.rollback()
         self._closed = True
 
     # Compatibility hooks expected by SQLAlchemy's SQLiteDialect_pysqlite on_connect
@@ -602,6 +694,7 @@ def connect(
     timeout: float = 20.0,
     scheme: Optional[str] = None,
     transport: Optional[Callable[..., Dict[str, Any]]] = None,
+    transactional: bool = False,
     **kwargs: Any,
 ) -> TursoConnection:
     """PEP 249 module-level `connect()` factory for Turso Hrana HTTP."""
@@ -611,6 +704,7 @@ def connect(
         timeout=timeout,
         scheme=scheme,
         transport=transport,
+        transactional=transactional,
     )
 
 
@@ -634,10 +728,6 @@ class TursoHTTPDialect(SQLiteDialect_pysqlite):
     def import_dbapi(cls) -> Any:
         import sys
         return sys.modules[__name__]
-
-    @classmethod
-    def dbapi(cls) -> Any:  # SQLAlchemy 1.4 backward compat
-        return cls.import_dbapi()
 
     def on_connect(self) -> Optional[Callable[[Any], None]]:
         # Skip pysqlite local UDF registration (`regexp`/`floor`) over HTTP
@@ -665,6 +755,7 @@ class TursoHTTPDialect(SQLiteDialect_pysqlite):
             "url": target_url,
             "auth_token": auth_token,
             "timeout": timeout,
+            "transactional": True,
         }
         if scheme:
             kwargs["scheme"] = scheme

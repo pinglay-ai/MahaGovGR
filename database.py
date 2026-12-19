@@ -11,12 +11,10 @@ Bank GBD Maharashtra Government Intelligence Monitor.
 from __future__ import annotations
 
 import datetime
-import importlib.util
 import json
 import logging
 import os
 import threading
-import urllib.parse
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import (
@@ -40,7 +38,6 @@ from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 from turso_http import (
     build_sqlalchemy_turso_url,
     register_turso_dialect,
-    resolve_pipeline_endpoint,
 )
 
 logger = logging.getLogger("database")
@@ -143,7 +140,9 @@ class GRDocument(Base):
     alerts = relationship(
         "Alert", back_populates="gr_document", cascade="all, delete-orphan"
     )
-    scheme_allocations = relationship("SchemeAllocation", back_populates="gr_document")
+    scheme_allocations = relationship(
+        "SchemeAllocation", back_populates="gr_document", cascade="all, delete-orphan"
+    )
 
     def __init__(self, **kwargs: Any) -> None:
         if not kwargs.get("gr_code") and kwargs.get("gr_number"):
@@ -297,19 +296,6 @@ class OfficerMovement(Base):
     officer = relationship("Officer", back_populates="movements")
 
 
-class Location(Base):
-    """Districts and Divisions in Maharashtra with Pune Division focus."""
-
-    __tablename__ = "locations"
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    name = Column(String(100), unique=True, nullable=False, index=True)
-    division = Column(String(100), nullable=False, index=True)
-    is_pune_division = Column(Boolean, default=False, index=True)
-    kotak_branch_count = Column(Integer, default=0)
-    ytd_allocated_cr = Column(Float, default=0.0)
-
-
 class Alert(Base):
     """Commercial intelligence alerts triggered for Kotak Mahindra Bank GBD."""
 
@@ -369,8 +355,101 @@ class DailyRun(Base):
     log_messages = Column(Text, nullable=True)
 
 
-# Alias required by cloud monitoring & GEMINI.md
-RunHistory = DailyRun
+def parse_json_list_field(raw: Any) -> List[str]:
+    """Safely parses JSON array or comma-delimited string fields such as `pune_region_match`."""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str):
+        txt = raw.strip()
+        if not txt:
+            return []
+        if txt.startswith("["):
+            try:
+                parsed = json.loads(txt)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                return []
+        return [p.strip() for p in txt.split(",") if p.strip()]
+    return []
+
+
+def compute_gr_financials(
+    gr: GRDocument,
+    events: Optional[List[FinancialEvent]] = None,
+) -> Tuple[float, float, bool, float]:
+    """
+    Single source of truth returning `(release_cr, outlay_cr, is_pune, pune_release_cr)`
+    across processor, FastAPI endpoints, and email briefings.
+    """
+    doc_type = (getattr(gr, "document_type", None) or "").lower()
+    rel_attr = getattr(gr, "current_sanctioned_release_crores", None)
+    if any(k in doc_type for k in ("corrigendum", "shuddhipatrak", "policy circular", "transfer")):
+        release_cr = 0.0
+    elif "administrative approval" in doc_type:
+        release_cr = float(rel_attr) if rel_attr is not None else 0.0
+    elif rel_attr is not None:
+        release_cr = float(rel_attr)
+    else:
+        release_cr = float(getattr(gr, "total_amount_cr", 0.0) or 0.0)
+
+    outlay_raw = float(getattr(gr, "total_scheme_outlay_crores", 0.0) or 0.0)
+    outlay_cr = max(outlay_raw, release_cr)
+
+    pune_tags = parse_json_list_field(getattr(gr, "pune_region_match", None))
+    is_pune = bool(int(getattr(gr, "pune_relevance_score", 0) or 0) >= 70 or len(pune_tags) > 0)
+    if not is_pune or release_cr <= 0.0:
+        pune_release_cr = 0.0
+    elif events:
+        ev_pune = sum(float(e.pune_component_cr or 0.0) for e in events)
+        pune_release_cr = ev_pune if 0.0 < ev_pune <= release_cr else release_cr
+    else:
+        pune_release_cr = release_cr
+
+    return release_cr, outlay_cr, is_pune, pune_release_cr
+
+
+_SENIOR_OFFICER_SIGNALS = (
+    "ias",
+    "ips",
+    "ifs",
+    "irs",
+    "class-1",
+    "class 1",
+    "commissioner",
+    "collector",
+    "ceo",
+    "chief executive",
+    "secretary",
+    "director",
+    "metropolitan",
+    "सचिव",
+    "आयुक्त",
+    "जिल्हाधिकारी",
+    "मुख्य कार्यकारी",
+)
+_JUNIOR_CADRE_EXCLUSIONS = ("group-b", "group b", "class-2", "class ii", "गट-ब", "गट ब")
+
+
+def is_actionable_senior_officer(
+    cadre: Optional[str],
+    designation: Optional[str],
+    transfer_date: Optional[datetime.date] = None,
+    max_age_days: int = 90,
+) -> bool:
+    """Filters production officer radar to recent senior IAS / Class-1 signatory postings."""
+    blob = f"{cadre or ''} {designation or ''}".lower()
+    if any(excl in blob for excl in _JUNIOR_CADRE_EXCLUSIONS):
+        return False
+    if not any(sig in blob for sig in _SENIOR_OFFICER_SIGNALS):
+        return False
+    if transfer_date is not None and max_age_days > 0:
+        cutoff = datetime.date.today() - datetime.timedelta(days=max_age_days)
+        if transfer_date < cutoff:
+            return False
+    return True
 
 
 # ------------------------------------------------------------------------------
@@ -393,10 +472,6 @@ class ManagedSession(Session):
 def _normalize_mode(mode: Optional[str]) -> str:
     raw = (mode or os.getenv("APP_MODE", "production") or "production").strip().lower()
     return "demo" if raw == "demo" else "production"
-
-
-def _has_native_libsql() -> bool:
-    return importlib.util.find_spec("sqlalchemy_libsql") is not None
 
 
 def _ensure_parent_dir(file_path: str) -> None:
@@ -434,15 +509,6 @@ def get_database_url(mode: str = "production") -> str:
     turso_url = os.getenv("TURSO_DATABASE_URL", "").strip()
     if turso_url:
         turso_token = os.getenv("TURSO_AUTH_TOKEN", "").strip()
-        if os.getenv("USE_LIBSQL_NATIVE") == "1" and _has_native_libsql():
-            endpoint, inline_token = resolve_pipeline_endpoint(turso_url)
-            parsed = urllib.parse.urlsplit(endpoint)
-            tok = turso_token or inline_token or ""
-            q: Dict[str, str] = {"secure": "false" if parsed.scheme == "http" else "true"}
-            if tok:
-                q["authToken"] = tok
-            return f"sqlite+libsql://{parsed.netloc}?{urllib.parse.urlencode(q)}"
-
         register_turso_dialect()
         return build_sqlalchemy_turso_url(turso_url, turso_token)
 
@@ -596,6 +662,11 @@ def seed_reference_data(session: Session) -> None:
         {"code": "TRD", "name_en": "Tribal Development Department", "name_mr": "आदिवासी विकास विभाग", "slug": "tribal-development", "total_budget_fy_cr": 12100.0},
         {"code": "HOM", "name_en": "Home Department", "name_mr": "गृह विभाग", "slug": "home", "total_budget_fy_cr": 22000.0},
         {"code": "FIN", "name_en": "Finance Department", "name_mr": "वित्त विभाग", "slug": "finance", "total_budget_fy_cr": 45000.0},
+        {"code": "PLN", "name_en": "Planning Department", "name_mr": "नियोजन विभाग", "slug": "planning", "total_budget_fy_cr": 18200.0},
+        {"code": "WSSD", "name_en": "Water Supply & Sanitation Department", "name_mr": "पाणीपुरवठा व स्वच्छता विभाग", "slug": "water-supply-sanitation", "total_budget_fy_cr": 9600.0},
+        {"code": "PHD", "name_en": "Public Health Department", "name_mr": "सार्वजनिक आरोग्य विभाग", "slug": "public-health", "total_budget_fy_cr": 14800.0},
+        {"code": "HTE", "name_en": "Higher & Technical Education", "name_mr": "उच्च व तंत्र शिक्षण विभाग", "slug": "higher-technical-education", "total_budget_fy_cr": 13400.0},
+        {"code": "RFD", "name_en": "Revenue & Forest Department", "name_mr": "महसूल व वन विभाग", "slug": "revenue-forest", "total_budget_fy_cr": 15900.0},
         {"code": "GAD", "name_en": "General Administration Department", "name_mr": "सामान्य प्रशासन विभाग", "slug": "general-administration", "total_budget_fy_cr": 6800.0},
     ]
 
@@ -626,25 +697,6 @@ def seed_reference_data(session: Session) -> None:
     for ag in agencies_data:
         if ag["code"] not in existing_agency_codes:
             session.add(ImplementingAgency(**ag))
-            changed = True
-
-    locations_data = [
-        {"name": "Pune", "division": "Pune", "is_pune_division": True, "kotak_branch_count": 48},
-        {"name": "Pimpri-Chinchwad", "division": "Pune", "is_pune_division": True, "kotak_branch_count": 18},
-        {"name": "Satara", "division": "Pune", "is_pune_division": True, "kotak_branch_count": 8},
-        {"name": "Kolhapur", "division": "Pune", "is_pune_division": True, "kotak_branch_count": 12},
-        {"name": "Sangli", "division": "Pune", "is_pune_division": True, "kotak_branch_count": 9},
-        {"name": "Solapur", "division": "Pune", "is_pune_division": True, "kotak_branch_count": 10},
-        {"name": "Mumbai City", "division": "Konkan", "is_pune_division": False, "kotak_branch_count": 75},
-        {"name": "Thane", "division": "Konkan", "is_pune_division": False, "kotak_branch_count": 35},
-        {"name": "Nagpur", "division": "Nagpur", "is_pune_division": False, "kotak_branch_count": 22},
-        {"name": "Chhatrapati Sambhajinagar", "division": "Chhatrapati Sambhajinagar", "is_pune_division": False, "kotak_branch_count": 14},
-    ]
-
-    existing_loc_names = {row[0] for row in session.query(Location.name).all()}
-    for loc in locations_data:
-        if loc["name"] not in existing_loc_names:
-            session.add(Location(**loc))
             changed = True
 
     if changed:

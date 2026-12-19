@@ -73,6 +73,8 @@ def _clean_env_and_caches(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "GOOGLE_CLOUD_LOCATION",
         "K_SERVICE",
         "CLOUD_RUN_REGION",
+        "SESSION_SECRET",
+        "CORS_ORIGINS",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("APP_MODE", "production")
@@ -819,7 +821,12 @@ def test_7_all_fastapi_endpoints_and_open_peer_review(monkeypatch: pytest.Monkey
     dispatch_demo = client.post("/api/intelligence/email-dispatch", headers=demo_headers)
     assert dispatch_demo.status_code == 400  # Demo quarantine blocks live email dispatch
 
-    dispatch_prod = client.post("/api/intelligence/email-dispatch")
+    # Fail-closed (503) when TEAM_ACCESS_PASSCODE is unset on production email dispatch
+    dispatch_unconfigured = client.post("/api/intelligence/email-dispatch")
+    assert dispatch_unconfigured.status_code == 503
+
+    monkeypatch.setenv("TEAM_ACCESS_PASSCODE", "KotakPeerPin2026")
+    dispatch_prod = client.post("/api/intelligence/email-dispatch", headers={"X-Kotak-Pin": "KotakPeerPin2026"})
     assert dispatch_prod.status_code == 200
     assert dispatch_prod.json()["sent"] is False
     assert dispatch_prod.json()["transport"] == "preview_file"
@@ -1012,7 +1019,7 @@ def test_10_ssrf_email_masking_roster_guard_and_rate_limit(monkeypatch: pytest.M
     assert "private.lead@example.org" in unlocked_preview["recipient"]
     client.post("/api/auth/logout")
 
-    # 3. Production alert assignment allows roster RM selection, blocks arbitrary vandalism without PIN
+    # 3. Production alert mutations require PIN (both RM and status), while Demo stays open
     engine = init_db(mode="production")
     sess = get_session(engine, mode="production")
     dept = sess.query(Department).first()
@@ -1040,17 +1047,33 @@ def test_10_ssrf_email_masking_roster_guard_and_rate_limit(monkeypatch: pytest.M
     prod_alert_id = al.id
     sess.close()
 
-    roster_ok = client.patch(
+    unauth_rm = client.patch(
         f"/api/intelligence/alerts/{prod_alert_id}",
         json={"assigned_to_rm": "Pooja Kulkarni (Senior RM PMRDA)"},
     )
+    assert unauth_rm.status_code == 401
+
+    unauth_status = client.patch(
+        f"/api/intelligence/alerts/{prod_alert_id}",
+        json={"status": "Closed"},
+    )
+    assert unauth_status.status_code == 401
+
+    pin_hdr = {"X-Kotak-Pin": "SprintGuard#2026"}
+    roster_ok = client.patch(
+        f"/api/intelligence/alerts/{prod_alert_id}",
+        json={"assigned_to_rm": "Pooja Kulkarni (Senior RM PMRDA)", "status": "In Progress"},
+        headers=pin_hdr,
+    )
     assert roster_ok.status_code == 200
+    assert roster_ok.json()["status"] == "In Progress"
 
     vandal_blocked = client.patch(
         f"/api/intelligence/alerts/{prod_alert_id}",
         json={"assigned_to_rm": "DEFACED BY BOT"},
+        headers=pin_hdr,
     )
-    assert vandal_blocked.status_code == 403
+    assert vandal_blocked.status_code == 400
 
     # 4. Per-IP sliding-window rate limit returns 429 after 12 AI calls/min
     api_index._RATE_BUCKETS.clear()
@@ -1195,4 +1218,202 @@ def test_11_date_range_backfill_and_incremental_watermark_dedup(monkeypatch: pyt
     fresh_briefing = email_gen.generate_daily_briefing(include_already_emailed=False)
     assert fresh_briefing["included_gr_codes"] == ["2026122011110099"]
     email_gen.session.close()
+    proc.session.close()
+
+
+# ==============================================================================
+# TEST 12: Turso Hrana Interactive Transaction Baton & Rollback Atomicity
+# ==============================================================================
+def test_12_turso_http_atomic_transaction_baton_rollback():
+    recorded: List[Dict[str, Any]] = []
+
+    def _tx_transport(url: str, headers: Dict[str, str], payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        recorded.append({"url": url, "payload": payload})
+        reqs = payload["requests"]
+        results = []
+        for r in reqs:
+            if r["type"] == "close":
+                results.append({"type": "ok", "response": {"type": "close"}})
+            else:
+                results.append(
+                    {
+                        "type": "ok",
+                        "response": {
+                            "type": "execute",
+                            "result": {"cols": [], "rows": [], "affected_row_count": 1, "last_insert_rowid": "7"},
+                        },
+                    }
+                )
+        has_close = any(r["type"] == "close" for r in reqs)
+        return {
+            "baton": None if has_close else f"baton-step-{len(recorded)}",
+            "base_url": None if has_close else "https://sticky-node-1.turso.io",
+            "results": results,
+        }
+
+    conn = turso_http.connect(
+        "libsql://mahagov-aiworld.aws-ap-south-1.turso.io",
+        auth_token="test-tok",
+        transport=_tx_transport,
+        transactional=True,
+    )
+    cur = conn.cursor()
+    # Read outside transaction stays 1-roundtrip stateless with close
+    cur.execute("SELECT 1")
+    assert recorded[0]["payload"]["requests"][-1] == {"type": "close"}
+
+    # First DML auto-pipelines BEGIN without closing stream
+    cur.execute("INSERT INTO gr_documents (gr_code) VALUES (?)", ("TX-001",))
+    assert [r["stmt"]["sql"] for r in recorded[1]["payload"]["requests"]] == [
+        "BEGIN",
+        "INSERT INTO gr_documents (gr_code) VALUES (?)",
+    ]
+    assert "baton" not in recorded[1]["payload"]
+
+    # Second DML reuses sticky base_url + baton
+    cur.execute("DELETE FROM financial_events WHERE gr_document_id = ?", (7,))
+    assert recorded[2]["url"] == "https://sticky-node-1.turso.io/v2/pipeline"
+    assert recorded[2]["payload"]["baton"] == "baton-step-2"
+
+    # Rollback sends ROLLBACK + close on sticky stream
+    conn.rollback()
+    assert recorded[3]["url"] == "https://sticky-node-1.turso.io/v2/pipeline"
+    assert recorded[3]["payload"]["baton"] == "baton-step-3"
+    assert recorded[3]["payload"]["requests"] == [
+        {"type": "execute", "stmt": {"sql": "ROLLBACK"}},
+        {"type": "close"},
+    ]
+    conn.close()
+
+
+# ==============================================================================
+# TEST 13: Proxy IP Anti-Spoofing, Corrupt PDF Reject & Recipient Relay Lockdown
+# ==============================================================================
+def test_13_proxy_ip_spoofing_corrupt_pdf_and_recipient_lockdown(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("K_SERVICE", "kotak-maha-gbd-monitor")
+    monkeypatch.setenv("TEAM_ACCESS_PASSCODE", "LockdownPin#99")
+    monkeypatch.setenv("RESEND_API_KEY", "re_mock_lockdown")
+    monkeypatch.setenv("RECIPIENT_EMAILS", "authorized.team@example.com")
+    api_index._RATE_BUCKETS.clear()
+
+    client = TestClient(app)
+
+    # 1. Corrupt non-PDF upload rejected with HTTP 400
+    bad_pdf = client.post(
+        "/api/intelligence/ai-analyze-custom",
+        files={"file": ("not_a_pdf.pdf", b"<html>not a pdf</html>", "application/pdf")},
+    )
+    assert bad_pdf.status_code == 400
+    assert "%PDF" in bad_pdf.json()["detail"]
+
+    # 2. Rotating leftmost X-Forwarded-For values CANNOT bypass Cloud Run rate limit
+    api_index._RATE_BUCKETS.clear()
+    codes = []
+    for i in range(13):
+        # Google Front End appends `<real_client_ip>, <gfe_ip>` after caller's spoofed header
+        spoofed_xff = f"198.51.100.{i + 1}, 203.0.113.50, 35.191.0.1"
+        r = client.post(
+            "/api/intelligence/ai-analyze-custom",
+            headers={"X-Forwarded-For": spoofed_xff},
+            json={"gr_text": "पुणे मनपा ₹ १० कोटी वितरित."},
+        )
+        codes.append(r.status_code)
+    assert codes[:12] == [200] * 12
+    assert codes[12] == 429
+
+    # 3. /api/send-email ignores caller-supplied `recipients` override in JSON body
+    sent_to: List[Any] = []
+
+    def _capture_resend(url: str, headers: Dict[str, str], json: Dict[str, Any], timeout: int = 20):
+        sent_to.append(json.get("to"))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"id": "re_safe_1"}
+        return resp
+
+    monkeypatch.setattr("email_generator.requests.post", _capture_resend)
+    send_res = client.post(
+        "/api/send-email",
+        headers={"X-Kotak-Pin": "LockdownPin#99"},
+        json={"recipients": ["attacker@evil.example"], "recipient": "attacker2@evil.example"},
+    )
+    assert send_res.status_code == 200
+    assert sent_to == [["authorized.team@example.com"]]
+
+
+# ==============================================================================
+# TEST 14: Work-Selection Pre-Approval Guardrail, MIDC Disambiguation & Scheme Cap
+# ==============================================================================
+def test_14_work_selection_guardrail_midc_disambiguation_and_scheme_cap():
+    extractor = GRExtractor(api_key="", config_path=str(ROOT_DIR / "config.yaml"))
+
+    # 1. Planning Dept `विकास कामांची निवड` without disbursement -> Administrative Approval, 0.0 Cr release
+    res_plan = extractor.extract(
+        {
+            "gr_number": "PLN-2026/MLA-WORK-11",
+            "department_name": "Planning Department",
+            "raw_text_mr": (
+                "आमदार स्थानिक विकास कार्यक्रमांतर्गत रु. १५.०० कोटी रकमेच्या विकास कामांची निवड करण्याबाबत "
+                "व जिल्हाधिकाऱ्यांना प्रशासकीय मान्यता देण्याचे अधिकार."
+            ),
+        }
+    )
+    assert res_plan["document_type"] == "Administrative Approval"
+    assert res_plan["current_sanctioned_release_crores"] == 0.0
+    assert res_plan["total_scheme_outlay_crores"] == pytest.approx(15.0, abs=1e-2)
+
+    # 2. Talegaon Dabhade Municipal Council is NOT mis-tagged as `MIDC Talegaon`
+    res_muni = extractor.extract(
+        {
+            "gr_number": "UDD-2026/TALEGAON-MUNI",
+            "department_name": "Urban Development Department",
+            "raw_text_en": (
+                "Sanctioned immediate grant release of ₹12.00 Crore to Talegaon Dabhade Municipal Council "
+                "in Pune District for urban water supply pipeline."
+            ),
+        }
+    )
+    assert "MIDC Talegaon" not in res_muni["pune_region_match"]
+    assert res_muni["pune_score"] >= 80
+    assert res_muni["current_sanctioned_release_crores"] == pytest.approx(12.0, abs=1e-2)
+
+    # 3. Canonical Scheme tracking guarantees Total Outlay >= Released YTD across multi-GR tranches
+    proc = GRProcessor(config_path=str(ROOT_DIR / "config.yaml"), mode="production")
+    for idx, rel in enumerate((60.0, 75.0), start=1):
+        raw = {
+            "gr_code": f"202612208888000{idx}",
+            "gr_number": f"UDD-SCH-CAP-{idx}",
+            "gr_date": "2026-12-15",
+            "department_code": "UDD",
+            "department_name": "Urban Development Department",
+            "subject_en": f"Tranche {idx} release of ₹{rel} Cr",
+        }
+        ext = {
+            "department": "Urban Development Department",
+            "gr_number": raw["gr_number"],
+            "gr_date": "2026-12-15",
+            "subject": raw["subject_en"],
+            "document_type": "Tranche Release",
+            "new_scheme": idx == 1,
+            "scheme_name": "Maharashtra Urban Renewal Mission",
+            "total_scheme_outlay_crores": 100.0,
+            "current_sanctioned_release_crores": rel,
+            "verbatim_financial_proof": f"Released ₹{rel} Cr",
+            "verification_confidence": "High",
+            "kotak_gbd_product": "Single Nodal Account",
+            "pune_region_match": ["PMC"],
+            "financial_events": [{"amount_cr": rel, "type": "fund_release", "agency": "PMC"}],
+            "pune_score": 95,
+            "fund_flow_score": 85,
+            "banking_opportunity_score": 90,
+            "confidence": 0.95,
+            "reasoning": {"fact": "Fact", "inference": "Inf", "prediction": "Pred"},
+        }
+        proc._save_gr_and_score(raw, ext, raw["gr_code"], f"sha-{idx}", "commit-1")
+
+    from database import Scheme
+
+    sch = proc.session.query(Scheme).filter(Scheme.name_en == "Maharashtra Urban Renewal Mission").one()
+    assert sch.current_fy_released_cr == pytest.approx(135.0, abs=1e-2)
+    assert sch.total_allocation_cr >= sch.current_fy_released_cr
     proc.session.close()

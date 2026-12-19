@@ -43,6 +43,12 @@ COPY api ./api
 COPY data/run_ledger.json ./data/run_ledger.json
 COPY --from=frontend-builder /build/dist ./dist
 
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/data \
+    && chown -R appuser:appuser /app
+
+USER appuser
+
 EXPOSE 8080
 
 CMD ["python", "app.py"]

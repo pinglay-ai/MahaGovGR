@@ -30,6 +30,13 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+try:
+    import certifi
+
+    _CA_BUNDLE: bool | str = certifi.where()
+except ImportError:  # pragma: no cover
+    _CA_BUNDLE = True
+
 load_dotenv()
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -92,6 +99,148 @@ def validate_public_pdf_url(raw_url: str) -> str:
             raise ValueError("Local, private, or cloud metadata network URLs are not permitted.")
 
     return url
+
+
+def safe_fetch_pdf_bytes(
+    pdf_url: str,
+    gr_code: str = "",
+    max_bytes: int = MAX_PDF_URL_BYTES,
+    timeout: Optional[Tuple[float, float]] = None,
+) -> Tuple[bytes, str]:
+    """
+    SSRF-safe, DNS-rebinding-guarded PDF downloader shared by `ai_extractor.py` and `ingestion.py`.
+    Uses `certifi` CA bundle first and scopes TLS fallback strictly to `*.maharashtra.gov.in`.
+    Returns `(pdf_bytes, resolved_url)`.
+    """
+    candidate_urls: List[str] = []
+    if (pdf_url or "").strip():
+        clean_primary = validate_public_pdf_url(pdf_url)
+        candidate_urls.append(clean_primary)
+        prim_host = (urlparse(clean_primary).hostname or "").lower()
+        if "gr.maharashtra.gov.in" in prim_host and "/English/" in clean_primary:
+            candidate_urls.append(clean_primary.replace("/English/", "/Marathi/"))
+
+    code = gr_code if re.fullmatch(r"\d{14,22}", gr_code or "") else ""
+    if not code and pdf_url:
+        m = re.search(r"(?<!\d)(\d{14,22})(?!\d)", pdf_url)
+        if m:
+            code = m.group(1)
+    if code:
+        for clean_gov in (
+            f"https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/{code}.pdf",
+            f"https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/Marathi/{code}.pdf",
+            f"https://archive.org/download/in.gov.maharashtra.gr.{code}/{code}.pdf",
+        ):
+            if clean_gov not in candidate_urls:
+                candidate_urls.append(clean_gov)
+
+    if not candidate_urls:
+        raise ValueError("pdf_url must be a valid http(s) URL.")
+
+    eff_timeout = timeout or ((3.5, 10.0) if os.getenv("VERCEL") else (4.0, 18.0))
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/pdf,*/*",
+    }
+
+    saw_html_page = False
+    last_req_err: Optional[requests.RequestException] = None
+
+    for cand_url in candidate_urls:
+        validate_public_pdf_url(cand_url)
+        cand_host = (urlparse(cand_url).hostname or "").lower()
+        is_maha_gov = cand_host == "maharashtra.gov.in" or cand_host.endswith(".maharashtra.gov.in")
+        verify_modes: List[bool | str] = [_CA_BUNDLE, False] if is_maha_gov else [_CA_BUNDLE]
+
+        for verify_ssl in verify_modes:
+            try:
+                cur_url = cand_url
+                resp: Optional[requests.Response] = None
+                for _ in range(4):
+                    resp = requests.get(
+                        cur_url,
+                        headers=headers,
+                        timeout=eff_timeout,
+                        stream=True,
+                        verify=verify_ssl,
+                        allow_redirects=False,
+                    )
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                        next_url = urljoin(cur_url, resp.headers["Location"])
+                        resp.close()
+                        cur_url = validate_public_pdf_url(next_url)
+                        continue
+                    break
+                assert resp is not None
+
+                # Pin connected socket peer IP against DNS-rebinding TOCTOU
+                raw_conn = getattr(getattr(resp, "raw", None), "_connection", None)
+                sock = getattr(raw_conn, "sock", None)
+                if sock is not None and hasattr(sock, "getpeername"):
+                    try:
+                        peer_ip_str = str(sock.getpeername()[0]).split("%", 1)[0]
+                        peer_ip = ipaddress.ip_address(peer_ip_str)
+                    except ValueError:
+                        peer_ip = None
+                    if peer_ip is not None and not peer_ip.is_global:
+                        resp.close()
+                        raise ValueError("Local, private, or cloud metadata network URLs are not permitted.")
+
+                if resp.status_code >= 400:
+                    status = resp.status_code
+                    resp.close()
+                    last_req_err = requests.HTTPError(f"HTTP {status} fetching {cand_url}")
+                    break
+
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype:
+                    saw_html_page = True
+
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit() and int(cl) > max_bytes:
+                    resp.close()
+                    limit_mb = max_bytes // (1024 * 1024)
+                    raise ValueError(f"Remote PDF exceeds {limit_mb} MB maximum upload limit.")
+
+                chunks: List[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        resp.close()
+                        limit_mb = max_bytes // (1024 * 1024)
+                        raise ValueError(f"Remote PDF exceeds {limit_mb} MB maximum upload limit.")
+                    chunks.append(chunk)
+                resp.close()
+                raw = b"".join(chunks)
+                if raw.startswith(b"%PDF"):
+                    return raw, cur_url
+                break
+            except ValueError:
+                raise
+            except requests.exceptions.SSLError as exc:
+                last_req_err = exc
+                if verify_ssl is not False and is_maha_gov:
+                    logger.warning("NIC .maharashtra.gov.in TLS chain fallback triggered for %s: %s", cand_url, exc)
+                    continue
+                break
+            except requests.RequestException as exc:
+                last_req_err = exc
+                break
+
+    if saw_html_page:
+        raise ValueError(
+            "That URL returned an HTML web page rather than a direct .pdf document. "
+            "Open the GR on gr.maharashtra.gov.in and copy the direct .pdf download link."
+        )
+    if last_req_err is not None:
+        raise last_req_err
+    raise ValueError("URL did not return a valid PDF document.")
 
 PREFERRED_MULTIMODAL_MODELS: Tuple[str, ...] = (
     "gemini-3.8-flash",
@@ -212,6 +361,68 @@ PUNE_ENTITY_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
 ]
 
 CANONICAL_PUNE_ENTITIES = {name for name, _ in PUNE_ENTITY_PATTERNS}
+_MIDC_ENTITIES = {"MIDC Hinjawadi", "MIDC Chakan", "MIDC Ranjangaon", "MIDC Talegaon"}
+_INDUSTRIAL_CONTEXT_RE = re.compile(
+    r"\b(?:midc|industrial|infotech|it\s*park|sez|auto\s*hub|phase[-\s]*[ivx\d]+)\b|औद्योगिक|एमआयडीसी|आयटी\s*पार्क",
+    re.IGNORECASE,
+)
+_MUNICIPAL_COUNCIL_RE = re.compile(
+    r"(?:municipal\s+council|nagar\s*parishad|नगरपरिषद|नगर\s*परिषद|नगरपंचायत)",
+    re.IGNORECASE,
+)
+_WORK_SELECTION_PREAPPROVAL_KW = (
+    "विकास कामांची निवड",
+    "कामांची निवड करण्याबाबत",
+    "प्रशासकीय मान्यता देण्याचे अधिकार",
+    "selection of development works",
+    "selection of works under",
+)
+_EXPLICIT_DISBURSEMENT_KW = (
+    "निधी वितरित",
+    "निधीचे वितरण",
+    "निधी आहरित",
+    "निधी उपलब्ध करून",
+    "खात्यात वर्ग",
+    "खात्यावर जमा",
+    "सुपूर्द करण्यात",
+    "पहिला हप्ता",
+    "प्रथम हप्ता",
+    "दुसरा हप्ता",
+    "tranche release",
+    "immediate release",
+    "Immediate capital release",
+    "funds released",
+    "disbursed",
+    "disbursement of",
+)
+_TREASURY_BOOK_ENTRY_KW = (
+    "पुनर्विनियोजन",
+    "re-appropriation",
+    "reappropriation",
+    "प्रत्यार्पण",
+    "surrender of savings",
+    "कर्ज परतफेड",
+    "व्याज प्रदान",
+    "repayment of principal",
+)
+_CSS_SPARSH_KW = (
+    "centrally sponsored",
+    "central share",
+    "केंद्र पुरस्कृत",
+    "केंद्र हिस्सा",
+    "केंद्र शासनाचा",
+    "pfms",
+    "sparsh",
+    "e-kuber",
+    "ekuber",
+    "amrut",
+    "pmay",
+    "jal jeevan",
+    "nhm",
+    "samagra shiksha",
+    "pmgsy",
+    "swachh bharat",
+)
 
 
 # ------------------------------------------------------------------------------
@@ -248,12 +459,13 @@ class GRExtractionResult(BaseModel):
     gr_number: str = Field(default="", description="Official Government Resolution Number")
     gr_date: str = Field(default="", description="Date of GR in YYYY-MM-DD format")
     subject: str = Field(default="", description="Summary subject in English")
+    subject_mr: str = Field(default="", description="Concise Marathi (Devanagari) subject line from the GR")
     document_type: DocumentTypeLiteral = Field(
         default="Policy Circular",
         description="Strict classification of GR action",
     )
     new_scheme: bool = Field(default=False, description="Whether this GR launches a new scheme")
-    scheme_name: str = Field(default="", description="Name of the government scheme if applicable")
+    scheme_name: str = Field(default="", description="Concise English Title-Case name of the government scheme if applicable")
     total_scheme_outlay_crores: float = Field(
         default=0.0,
         ge=0.0,
@@ -306,23 +518,38 @@ def normalize_devanagari_digits(text: str) -> str:
 
 
 def detect_pune_entities(text: str, existing: Optional[List[str]] = None) -> List[str]:
-    """Detects canonical Pune regional entities in Marathi & English text."""
-    lower = (text or "").lower()
+    """Detects canonical Pune regional entities in Marathi & English text, disambiguating MIDCs from municipal councils."""
+    raw_text = text or ""
+    lower = raw_text.lower()
+    has_industrial = bool(_INDUSTRIAL_CONTEXT_RE.search(raw_text))
+    has_municipal_only = bool(_MUNICIPAL_COUNCIL_RE.search(raw_text) and not has_industrial)
     found: List[str] = []
+
+    def _allow_midc(canon: str, item_hint: str = "") -> bool:
+        if canon not in _MIDC_ENTITIES:
+            return True
+        if has_industrial:
+            return True
+        if not has_municipal_only and "midc" in item_hint.lower():
+            return True
+        return False
+
     if existing:
         for item in existing:
             clean = str(item).strip()
-            if clean in CANONICAL_PUNE_ENTITIES and clean not in found:
+            if clean in CANONICAL_PUNE_ENTITIES and clean not in found and _allow_midc(clean, clean):
                 found.append(clean)
             else:
                 item_low = clean.lower()
                 for canon, patterns in PUNE_ENTITY_PATTERNS:
                     if (canon.lower() == item_low or any(p in item_low for p in patterns)) and canon not in found:
-                        found.append(canon)
+                        if _allow_midc(canon, clean):
+                            found.append(canon)
 
     for canon, patterns in PUNE_ENTITY_PATTERNS:
         if canon not in found and any(pat in lower for pat in patterns):
-            # Guard "sarthi" false positives on unrelated English words via word boundary for ASCII
+            if not _allow_midc(canon):
+                continue
             if canon == "SARTHI Pune" and "सारथी" not in lower:
                 if not re.search(r"\bsarthi\b", lower):
                     continue
@@ -385,7 +612,8 @@ class GRExtractor:
 
         self.model_name = explicit_primary or cfg_model or "gemini-3.8-flash"
         self.fallback_model = (env_fallback or cfg_fallback or "gemini-2.5-flash").split("/", 1)[-1]
-        self.timeout_ms = int(ai_cfg.get("timeout_ms", 45000))
+        raw_timeout = int(ai_cfg.get("timeout_ms", 45000))
+        self.timeout_ms = min(raw_timeout, 20000) if os.getenv("VERCEL") else raw_timeout
         self.client = None
         self._fallback_api_client = None
 
@@ -482,14 +710,19 @@ class GRExtractor:
         falls back to deterministic Devanagari/English heuristics when offline/unconfigured.
         """
         effective_pdf = pdf_bytes if pdf_bytes is not None else gr_record.get("pdf_bytes")
-        raw_text_en = str(gr_record.get("raw_text_en") or gr_record.get("gr_text") or gr_record.get("subject_en") or "").strip()
-        raw_text_mr = str(gr_record.get("raw_text_mr") or gr_record.get("subject_mr") or "").strip()
+        explicit_text_en = str(gr_record.get("raw_text_en") or gr_record.get("gr_text") or "").strip()
+        explicit_text_mr = str(gr_record.get("raw_text_mr") or "").strip()
+        raw_text_en = explicit_text_en or str(gr_record.get("subject_en") or "").strip()
+        raw_text_mr = explicit_text_mr or str(gr_record.get("subject_mr") or "").strip()
 
         if self.client and (effective_pdf or raw_text_en or raw_text_mr):
             candidate_chain = list(
-                dict.fromkeys(m for m in (self.model_name, self.fallback_model, "gemini-2.5-flash") if m)
+                dict.fromkeys(m for m in (self.model_name, self.fallback_model) if m)
             )
+            if os.getenv("VERCEL"):
+                candidate_chain = candidate_chain[:2]
             clients_to_try = [c for c in (self.client, self._fallback_api_client) if c is not None]
+            last_gemini_err: Optional[Exception] = None
             for active_client in clients_to_try:
                 for candidate_model in candidate_chain:
                     try:
@@ -502,11 +735,20 @@ class GRExtractor:
                             client_override=active_client,
                         )
                         if res:
+                            res["extraction_engine"] = "gemini_multimodal" if effective_pdf else "gemini_text"
+                            res["model_used"] = candidate_model
                             return res
                     except Exception as exc:
+                        last_gemini_err = exc
                         logger.warning("Gemini extraction failed on %s: %s", candidate_model, exc)
 
-        return self._extract_with_heuristics(gr_record)
+            if effective_pdf and not explicit_text_en and not explicit_text_mr:
+                raise RuntimeError(f"Gemini multimodal PDF analysis unavailable: {last_gemini_err}")
+
+        heur = self._extract_with_heuristics(gr_record)
+        heur["extraction_engine"] = "heuristic_fallback"
+        heur["model_used"] = "deterministic_heuristic"
+        return heur
 
     def extract_from_pdf_url(
         self,
@@ -514,103 +756,15 @@ class GRExtractor:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Safely downloads a `.gov.in` or mirrored PDF URL (max 20 MB, SSL fallback for `.gov.in`)
+        Safely downloads a `.gov.in` or mirrored PDF URL (max 20 MB) via `safe_fetch_pdf_bytes`
         and runs multimodal Gemini extraction.
         """
-        url = validate_public_pdf_url(pdf_url)
-        host = (urlparse(url).hostname or "").lower()
-
-        candidate_urls = [url]
-        if "gr.maharashtra.gov.in" in host and "/English/" in url:
-            candidate_urls.append(url.replace("/English/", "/Marathi/"))
-        code_m = re.search(r"(?<!\d)(\d{14,22})(?!\d)", url)
-        if code_m and "maharashtra.gov.in" in host:
-            code = code_m.group(1)
-            candidate_urls.append(f"https://archive.org/download/in.gov.maharashtra.gr.{code}/{code}.pdf")
-
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-            ),
-            "Accept": "application/pdf,*/*",
-        }
-
-        fetched_bytes: Optional[bytes] = None
-        last_req_err: Optional[requests.RequestException] = None
-
-        for cand_url in candidate_urls:
-            validate_public_pdf_url(cand_url)
-            cand_host = (urlparse(cand_url).hostname or "").lower()
-            is_gov = cand_host.endswith(".gov.in") or cand_host == "gov.in"
-            verify_modes = [True, False] if is_gov else [True]
-            for verify_ssl in verify_modes:
-                try:
-                    cur_url = cand_url
-                    resp: Optional[requests.Response] = None
-                    for _ in range(4):
-                        resp = requests.get(
-                            cur_url,
-                            headers=headers,
-                            timeout=25,
-                            stream=True,
-                            verify=verify_ssl,
-                            allow_redirects=False,
-                        )
-                        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
-                            next_url = urljoin(cur_url, resp.headers["Location"])
-                            resp.close()
-                            cur_url = validate_public_pdf_url(next_url)
-                            continue
-                        break
-                    assert resp is not None
-                    if resp.status_code >= 400:
-                        status = resp.status_code
-                        resp.close()
-                        last_req_err = requests.HTTPError(f"HTTP {status} fetching {cand_url}")
-                        break
-
-                    cl = resp.headers.get("Content-Length")
-                    if cl and cl.isdigit() and int(cl) > MAX_PDF_URL_BYTES:
-                        resp.close()
-                        raise ValueError("Remote PDF exceeds 20 MB maximum upload limit.")
-
-                    chunks: List[bytes] = []
-                    total = 0
-                    for chunk in resp.iter_content(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > MAX_PDF_URL_BYTES:
-                            resp.close()
-                            raise ValueError("Remote PDF exceeds 20 MB maximum upload limit.")
-                        chunks.append(chunk)
-                    resp.close()
-                    raw = b"".join(chunks)
-                    if raw.startswith(b"%PDF"):
-                        fetched_bytes = raw
-                        break
-                    break
-                except ValueError:
-                    raise
-                except requests.exceptions.SSLError as exc:
-                    last_req_err = exc
-                    if verify_ssl and is_gov:
-                        continue
-                    break
-                except requests.RequestException as exc:
-                    last_req_err = exc
-                    break
-            if fetched_bytes:
-                break
-
-        if not fetched_bytes:
-            if last_req_err is not None:
-                raise last_req_err
-            raise ValueError("URL did not return a valid PDF document.")
-
+        fetched_bytes, resolved_url = safe_fetch_pdf_bytes(pdf_url, max_bytes=MAX_PDF_URL_BYTES)
+        code_m = re.search(r"(?<!\d)(\d{14,22})(?!\d)", resolved_url) or re.search(
+            r"(?<!\d)(\d{14,22})(?!\d)", pdf_url
+        )
         rec: Dict[str, Any] = dict(metadata or {})
-        rec.setdefault("source_url", url)
+        rec["source_url"] = resolved_url
         if not rec.get("gr_number"):
             rec["gr_number"] = f"GR-{code_m.group(1)[-8:]}" if code_m else "GR-PDF-URL"
         rec.setdefault("gr_date", datetime.date.today().isoformat())
@@ -647,11 +801,20 @@ STRICT BANKING EXTRACTION RULES:
 4. Classify `document_type`:
    - If this is a `शुद्धिपत्रक` / Corrigendum fixing typos, re-designating clauses, or cancelling prior orders without releasing brand-new money -> `"Corrigendum (Shuddhipatrak)"` and `current_sanctioned_release_crores = 0.0`.
    - If `"Policy Circular"` or `"IAS/Officer Transfer"` -> `current_sanctioned_release_crores = 0.0`.
-   - If `"Administrative Approval"` ONLY (without fund release/disbursement authorization) -> put project cost in `total_scheme_outlay_crores` and `0.0` in `current_sanctioned_release_crores`.
-5. Populate `verbatim_financial_proof` with the exact verbatim Marathi or English sentence from the GR proving the financial release, and `proof_page_number` (1-based page integer if visible). Set `verification_confidence = "High"` ONLY when backed by a verbatim quote; otherwise `"Verify_PDF"`.
-6. Map `kotak_gbd_product` to the best fit among: `"SNA-SPARSH"`, `"Single Nodal Account"`, `"CNA"`, `"Escrow/SPV"`, `"CASA Float"`, `"DBT Mandate"`, `"Signatory Transition"`.
-7. Tag `pune_region_match` using exact canonical names from: `PMC`, `PCMC`, `PMRDA`, `MahaMetro Pune`, `SARTHI Pune`, `ZP Pune`, `Pune Smart City`, `MIDC Hinjawadi`, `MIDC Chakan`, `MIDC Ranjangaon`, `MIDC Talegaon`.
-8. If `document_type == "IAS/Officer Transfer"`, extract every officer posting into `officer_transfers`.
+   - If `"Administrative Approval"` ONLY (including `विकास कामांची निवड` / selection of works pending Collector administrative approval, WITHOUT an explicit treasury fund release/disbursement clause `निधी वितरित` / `निधी आहरित`) -> put project cost in `total_scheme_outlay_crores` and `0.0` in `current_sanctioned_release_crores`.
+   - If treasury re-appropriation (`पुनर्विनियोजन`), surrender of savings (`प्रत्यार्पण`), or debt/interest repayment (`कर्ज परतफेड` / `व्याज प्रदान`) -> `"Policy Circular"` and `current_sanctioned_release_crores = 0.0`.
+5. Populate `subject` in clear English, `subject_mr` in concise Marathi Devanagari from the GR header, and `scheme_name` in concise English Title Case (translate Marathi scheme names cleanly to English).
+6. Populate `verbatim_financial_proof` with the exact verbatim Marathi or English sentence from the GR proving the financial release, and `proof_page_number` (1-based page integer if visible). Set `verification_confidence = "High"` ONLY when backed by a verbatim quote; otherwise `"Verify_PDF"`.
+7. Map `kotak_gbd_product` strictly by banking mandate rules:
+   - `"SNA-SPARSH"`: ONLY Centrally Sponsored Schemes (CSS) linked to PFMS / RBI e-Kuber / Central+State share.
+   - `"CNA"`: Central Sector Schemes via Central Nodal Agencies.
+   - `"Escrow/SPV"`: Infrastructure capex, UIDF/NHB/HUDCO loans, Ring Road, Metro, Smart City, or MIDC land/project escrow.
+   - `"DBT Mandate"`: Scholarships (SARTHI/BARTI/MAHAJYOTI), farmer/citizen direct benefit subsidies.
+   - `"Single Nodal Account"`: Maharashtra State Sector scheme grants with dedicated nodal accounts.
+   - `"CASA Float"`: General municipal/departmental operational releases and contractor float.
+   - `"Signatory Transition"`: Senior IAS/Class-1 transfer orders.
+8. Tag `pune_region_match` using exact canonical names from: `PMC`, `PCMC`, `PMRDA`, `MahaMetro Pune`, `SARTHI Pune`, `ZP Pune`, `Pune Smart City`, `MIDC Hinjawadi`, `MIDC Chakan`, `MIDC Ranjangaon`, `MIDC Talegaon` (tag `MIDC *` ONLY when MIDC/औद्योगिक industrial estates are involved, NEVER for municipal councils like Talegaon Municipal Council).
+9. If `document_type == "IAS/Officer Transfer"`, extract senior IAS/Class-1 officer postings into `officer_transfers`.
 """
         system_instruction = (
             "You are a Senior Banking Intelligence Analyst for Kotak Mahindra Bank GBD. "
@@ -694,30 +857,77 @@ STRICT BANKING EXTRACTION RULES:
         data = validated.model_dump()
 
         doc_type = data["document_type"]
-        if doc_type in ("Corrigendum (Shuddhipatrak)", "Policy Circular", "IAS/Officer Transfer"):
-            data["current_sanctioned_release_crores"] = 0.0
-            for ev in data.get("financial_events", []):
-                ev["amount_cr"] = 0.0
+        proof = str(data.get("verbatim_financial_proof") or "").strip()
+        combined_guard_blob = (
+            f"{full_text}\n{data.get('subject', '')}\n{data.get('subject_mr', '')}\n{proof}\n"
+            f"{data.get('reasoning', {}).get('fact', '')}"
+        )
+        lower_guard = combined_guard_blob.lower()
+
+        has_explicit_disbursement = any(k.lower() in lower_guard for k in _EXPLICIT_DISBURSEMENT_KW)
+        is_work_selection = any(k.lower() in lower_guard for k in _WORK_SELECTION_PREAPPROVAL_KW)
+        is_book_entry = any(k.lower() in lower_guard for k in _TREASURY_BOOK_ENTRY_KW)
 
         release_cr = round(float(data.get("current_sanctioned_release_crores") or 0.0), 4)
         outlay_cr = round(float(data.get("total_scheme_outlay_crores") or 0.0), 4)
+
+        if is_book_entry and not has_explicit_disbursement:
+            doc_type = "Policy Circular"
+            data["document_type"] = doc_type
+            outlay_cr = max(outlay_cr, release_cr)
+            release_cr = 0.0
+        elif is_work_selection and not has_explicit_disbursement:
+            doc_type = "Administrative Approval"
+            data["document_type"] = doc_type
+            outlay_cr = max(outlay_cr, release_cr)
+            release_cr = 0.0
+
+        if doc_type in ("Corrigendum (Shuddhipatrak)", "Policy Circular", "IAS/Officer Transfer"):
+            release_cr = 0.0
+            for ev in data.get("financial_events", []):
+                ev["amount_cr"] = 0.0
+
         if release_cr > 0 and outlay_cr == 0.0:
+            outlay_cr = release_cr
+        elif release_cr > outlay_cr > 0.0:
             outlay_cr = release_cr
 
         data["current_sanctioned_release_crores"] = release_cr
         data["total_scheme_outlay_crores"] = outlay_cr
-
-        proof = str(data.get("verbatim_financial_proof") or "").strip()
         data["verbatim_financial_proof"] = proof
         if is_heuristic or (release_cr > 0.0 and not proof):
             data["verification_confidence"] = "Verify_PDF"
 
-        # Canonical Pune entity tagging
-        combined_probe = f"{full_text}\n{data.get('subject', '')}\n{data.get('department', '')}"
+        # Canonical Pune entity tagging (disambiguates MIDC industrial estates from municipal councils)
+        combined_probe = f"{full_text}\n{data.get('subject', '')}\n{data.get('subject_mr', '')}\n{data.get('department', '')}"
         pune_matches = detect_pune_entities(combined_probe, existing=data.get("pune_region_match"))
         data["pune_region_match"] = pune_matches
-        if pune_matches and data["pune_score"] < 85:
+        if pune_matches and (is_heuristic or int(data.get("pune_score") or 0) == 0):
             data["pune_score"] = 95 if any(x in pune_matches for x in ("PMC", "PCMC", "PMRDA")) else 88
+        elif not pune_matches and int(data.get("pune_score") or 0) == 0:
+            if any(k in combined_probe.lower() for k in ("talegaon dabhade", "baramati", "lonavala", "maval", "pune district", "पुणे जिल्हा", "तळेगाव दाभाडे")):
+                data["pune_score"] = 82
+
+        # Enforce accurate Kotak GBD product fit (prevent SNA-SPARSH on non-CSS state/UIDF sanctions)
+        prod = data.get("kotak_gbd_product") or "Single Nodal Account"
+        if doc_type == "IAS/Officer Transfer":
+            prod = "Signatory Transition"
+        elif prod == "SNA-SPARSH" and not any(k in lower_guard for k in _CSS_SPARSH_KW):
+            if any(
+                k in lower_guard
+                for k in ("uidf", "nhb", "hudco", "escrow", "ring road", "metro", "midc", "spv", "भूसंपादन", "मेट्रो", "एमआयडीसी")
+            ) or any(x in pune_matches for x in ("PMRDA", "MahaMetro Pune", "Pune Smart City", *_MIDC_ENTITIES)):
+                prod = "Escrow/SPV"
+            elif any(k in lower_guard for k in ("dbt", "mahadbt", "scholarship", "शिष्यवृत्ती", "लाभार्थी")) or "SARTHI Pune" in pune_matches:
+                prod = "DBT Mandate"
+            else:
+                prod = "Single Nodal Account"
+        data["kotak_gbd_product"] = prod
+
+        # Re-adjust scores when work-selection/book-entry clamped release_cr to 0
+        if release_cr == 0.0 and doc_type in ("Administrative Approval", "Policy Circular", "Corrigendum (Shuddhipatrak)"):
+            data["fund_flow_score"] = min(int(data.get("fund_flow_score") or 0), 20 if doc_type == "Administrative Approval" else 10)
+            data["banking_opportunity_score"] = min(int(data.get("banking_opportunity_score") or 0), 40 if outlay_cr > 0 else 15)
 
         # Sync financial_events with current_sanctioned_release_crores so downstream sums stay accurate
         events = data.get("financial_events") or []
@@ -733,6 +943,10 @@ STRICT BANKING EXTRACTION RULES:
                 }
             ]
 
+        if not data.get("subject_mr"):
+            cand_mr = str(gr_record.get("subject_mr") or "").strip()
+            if cand_mr:
+                data["subject_mr"] = cand_mr
         if not data.get("department"):
             data["department"] = str(
                 gr_record.get("department_name") or gr_record.get("department") or "General Administration Department"
@@ -1158,9 +1372,10 @@ STRICT BANKING EXTRACTION RULES:
         today_iso = datetime.date.today().isoformat()
         prompt = (
             f"Today is {today_iso}. Search verified official Maharashtra government notifications and major Indian "
-            "news portals from the last 48 hours for confirmed Maharashtra IAS officer, Municipal Commissioner "
-            "(especially PMC, PCMC, PMRDA), District Collector, or Zilla Parishad CEO transfer/posting orders. "
-            "Return ONLY a JSON array (empty array `[]` if none in the last 48 hours) where each object has keys: "
+            "news portals from the last 14 days for confirmed senior Maharashtra IAS officer, Municipal Commissioner "
+            "(especially PMC, PCMC, PMRDA), District Collector, Zilla Parishad CEO, or Mantralaya Principal/Additional "
+            "Chief Secretary transfer/posting orders (strictly IAS / Class-1; exclude Group-B / BDO / Tehsildar). "
+            "Return ONLY a JSON array (empty array `[]` if none in the last 14 days) where each object has keys: "
             "`officer_name`, `cadre`, `batch_year`, `old_designation`, `new_designation`, `old_department`, "
             "`new_department`, `old_location`, `new_location`, `transfer_date` (YYYY-MM-DD), `is_pune_relevant` (bool), "
             "`action_recommended`, and `source_url`."
@@ -1170,7 +1385,7 @@ STRICT BANKING EXTRACTION RULES:
         last_ground_err: Optional[Exception] = None
         clients_to_try = [c for c in (self.client, self._fallback_api_client) if c is not None]
         for active_client in clients_to_try:
-            for ground_model in dict.fromkeys(m for m in (self.model_name, "gemini-2.5-flash") if m):
+            for ground_model in dict.fromkeys(m for m in (self.fallback_model, self.model_name) if m):
                 try:
                     response = active_client.models.generate_content(
                         model=ground_model,
@@ -1193,17 +1408,29 @@ STRICT BANKING EXTRACTION RULES:
             return []
 
         try:
-
             grounded_urls: List[str] = []
+            chunk_uris: Dict[int, str] = {}
+            support_spans: List[Tuple[str, List[str]]] = []
+
             for cand in getattr(response, "candidates", None) or []:
                 gm = getattr(cand, "grounding_metadata", None)
                 if not gm:
                     continue
-                for chunk in getattr(gm, "grounding_chunks", None) or []:
+                for idx, chunk in enumerate(getattr(gm, "grounding_chunks", None) or []):
                     web = getattr(chunk, "web", None)
                     uri = getattr(web, "uri", None) if web else None
-                    if uri and str(uri).startswith(("http://", "https://")) and str(uri) not in grounded_urls:
-                        grounded_urls.append(str(uri))
+                    if uri and str(uri).startswith(("http://", "https://")):
+                        u_str = str(uri)
+                        chunk_uris[idx] = u_str
+                        if u_str not in grounded_urls:
+                            grounded_urls.append(u_str)
+                for sup in getattr(gm, "grounding_supports", None) or []:
+                    seg = getattr(sup, "segment", None)
+                    seg_txt = str(getattr(seg, "text", "") or "").lower()
+                    idxs = getattr(sup, "grounding_chunk_indices", None) or []
+                    uris = [chunk_uris[i] for i in idxs if i in chunk_uris]
+                    if seg_txt and uris:
+                        support_spans.append((seg_txt, uris))
 
             if not grounded_urls:
                 return []
@@ -1220,6 +1447,7 @@ STRICT BANKING EXTRACTION RULES:
             verified_items: List[Dict[str, Any]] = []
             grounded_set = set(grounded_urls)
             grounded_hosts = {(urlparse(u).hostname or "").lower() for u in grounded_urls}
+            skip_titles = {"shri", "smt", "ias", "ips", "ifs", "dr", "mr", "ms", "mrs"}
 
             for entry in parsed_list:
                 if not isinstance(entry, dict):
@@ -1228,16 +1456,36 @@ STRICT BANKING EXTRACTION RULES:
                 new_desig = str(entry.get("new_designation") or "").strip()
                 if not name or not new_desig:
                     continue
+                cadre_str = str(entry.get("cadre") or "IAS").strip()
+                if "group-b" in f"{cadre_str} {new_desig}".lower() or "गट-ब" in f"{cadre_str} {new_desig}":
+                    continue
 
-                cand_url = str(entry.get("source_url") or "").strip()
-                cand_host = (urlparse(cand_url).hostname or "").lower() if cand_url.startswith("http") else ""
+                # 1. Exact per-officer citation lookup via grounding_supports segment match
+                name_tokens = [
+                    t.lower()
+                    for t in re.split(r"[^A-Za-z]+", name)
+                    if len(t) >= 4 and t.lower() not in skip_titles
+                ]
+                verified_url = ""
+                for seg_txt, uris in support_spans:
+                    if name_tokens and any(tok in seg_txt for tok in name_tokens):
+                        verified_url = uris[0]
+                        break
 
-                if cand_url in grounded_set:
-                    verified_url = cand_url
-                elif cand_host and cand_host in grounded_hosts:
-                    verified_url = next(u for u in grounded_urls if (urlparse(u).hostname or "").lower() == cand_host)
-                else:
-                    verified_url = grounded_urls[0]
+                # 2. Fallback to exact grounded URL or matching grounded domain on entry.source_url
+                if not verified_url:
+                    cand_url = str(entry.get("source_url") or "").strip()
+                    cand_host = (urlparse(cand_url).hostname or "").lower() if cand_url.startswith("http") else ""
+                    if cand_url in grounded_set:
+                        verified_url = cand_url
+                    elif cand_host and cand_host in grounded_hosts:
+                        verified_url = next(u for u in grounded_urls if (urlparse(u).hostname or "").lower() == cand_host)
+                    elif len(parsed_list) == 1 and grounded_urls:
+                        verified_url = grounded_urls[0]
+
+                # Drop ungrounded officer claims rather than stamping an unrelated URL
+                if not verified_url:
+                    continue
 
                 verified_items.append(
                     {

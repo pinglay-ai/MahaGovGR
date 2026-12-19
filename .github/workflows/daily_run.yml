@@ -22,6 +22,10 @@ on:
         description: "Backfill only financial, scheme, IAS, and Pune GRs (true/false)"
         required: false
         default: "true"
+      send_email:
+        description: "Also dispatch the email briefing on manual run (true/false)"
+        required: false
+        default: "false"
 
 permissions:
   contents: write
@@ -92,18 +96,16 @@ jobs:
           python processor.py "${ARGS[@]}"
 
       - name: Generate & Dispatch 08:00 AM Kotak GBD Morning Briefing
+        if: github.event_name == 'schedule' || inputs.send_email == 'true'
         run: |
           python email_generator.py
 
-      - name: Commit Run Ledger & Fallback SQLite State
+      - name: Commit Run Ledger
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "Kotak GBD Intel Bot"
           if [ -f data/run_ledger.json ]; then
             git add data/run_ledger.json
-          fi
-          if [ -z "${TURSO_DATABASE_URL}" ] && [ -f data/maharashtra_gbd.db ]; then
-            git add -f data/maharashtra_gbd.db
           fi
           if ! git diff --staged --quiet; then
             git commit -m "chore(intel): update daily run ledger [skip ci]"

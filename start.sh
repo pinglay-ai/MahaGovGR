@@ -3,11 +3,6 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-if [ -d ".git" ] && git remote get-url origin >/dev/null 2>&1; then
-  echo "[start.sh] Pulling latest updates from git..."
-  git pull --rebase --autostash || true
-fi
-
 find_python() {
   for candidate in python3.12 python3.11 "$HOME/.local/bin/python3.11" /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11 python3; do
     if command -v "$candidate" >/dev/null 2>&1; then

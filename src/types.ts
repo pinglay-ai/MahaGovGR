@@ -36,6 +36,8 @@ export interface GRRecord {
   reasoning_inference: string;
   reasoning_prediction: string;
   source_url: string;
+  extraction_engine?: string;
+  model_used?: string;
   financial_events: FinancialEvent[];
 }
 
@@ -142,12 +144,9 @@ export interface PuneTargetAgency {
   kotak_opportunity_rating?: string;
   lead_amount_cr?: number;
   total_fund_flow_cr?: number;
-  leadAmount?: string;
   product_target?: string;
-  productTarget?: string;
   focus?: string;
   contact_target?: string;
-  contactTarget?: string;
   current_banking_partner?: string;
 }
 

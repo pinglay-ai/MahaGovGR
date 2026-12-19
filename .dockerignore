@@ -20,5 +20,8 @@ build
 *.db-shm
 *.db-journal
 briefing_preview.html
+SUBMISSION_READINESS.md
+demo
+scripts
 tests
 .DS_Store

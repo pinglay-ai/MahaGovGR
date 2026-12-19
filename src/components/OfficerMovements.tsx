@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Users, MapPin, Sparkles, MessageSquare, ExternalLink, Globe, FileCheck2 } from "lucide-react";
 import { OfficerRecord } from "../types";
+import { TERM_TOOLTIPS } from "../glossary";
 
 interface OfficerMovementsProps {
   officers: OfficerRecord[];
@@ -110,7 +111,7 @@ export const OfficerMovements: React.FC<OfficerMovementsProps> = ({ officers }) 
                       </a>
                     )}
                     <div className="text-right">
-                      <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                      <span className="text-[10px] uppercase font-bold text-slate-600 block">
                         Priority Score
                       </span>
                       <span className="text-sm font-black text-blue-700">
@@ -118,7 +119,7 @@ export const OfficerMovements: React.FC<OfficerMovementsProps> = ({ officers }) 
                       </span>
                     </div>
                     <div className="text-right border-l border-slate-200 pl-3">
-                      <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                      <span className="text-[10px] uppercase font-bold text-slate-600 block">
                         Influence Score
                       </span>
                       <span className="text-sm font-black text-slate-900">
@@ -131,7 +132,7 @@ export const OfficerMovements: React.FC<OfficerMovementsProps> = ({ officers }) 
                 {/* Transition Path */}
                 <div className="bg-slate-50 rounded-lg p-3 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs border border-slate-200">
                   <div>
-                    <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                    <span className="text-[10px] uppercase font-bold text-slate-600 block">
                       Previous Charge
                     </span>
                     <span className="text-slate-700 font-medium">
@@ -156,7 +157,10 @@ export const OfficerMovements: React.FC<OfficerMovementsProps> = ({ officers }) 
 
                 {/* Action & Pitch Script */}
                 <div className="space-y-2">
-                  <div className="bg-blue-50/50 border border-blue-200 rounded-lg p-3 flex items-start space-x-2 text-xs">
+                  <div
+                    className="bg-blue-50/50 border border-blue-200 rounded-lg p-3 flex items-start space-x-2 text-xs"
+                    title={TERM_TOOLTIPS["Signatory Transition"]}
+                  >
                     <Sparkles className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
                     <div>
                       <strong className="text-blue-900">

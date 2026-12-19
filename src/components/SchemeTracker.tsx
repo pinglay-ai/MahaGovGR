@@ -1,6 +1,7 @@
 import React from "react";
 import { ShieldAlert, Sparkles, History, Layers } from "lucide-react";
 import { SchemeRecord } from "../types";
+import { TERM_TOOLTIPS } from "../glossary";
 
 interface SchemeTrackerProps {
   schemes: SchemeRecord[];
@@ -51,7 +52,7 @@ export const SchemeTracker: React.FC<SchemeTrackerProps> = ({ schemes }) => {
                   <div>
                     <div className="flex items-center space-x-2">
                       {scheme.is_new ? (
-                        <span className="bg-red-500 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-full flex items-center space-x-1">
+                        <span className="bg-red-700 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-full flex items-center space-x-1">
                           <Sparkles className="w-3 h-3 mr-1" />
                           <span>NEW SCHEME LAUNCH</span>
                         </span>
@@ -60,7 +61,7 @@ export const SchemeTracker: React.FC<SchemeTrackerProps> = ({ schemes }) => {
                           ACTIVE SCHEME ({scheme.status || "Active"})
                         </span>
                       )}
-                      <span className="text-xs text-slate-500 font-medium">
+                      <span className="text-xs text-slate-600 font-medium">
                         Dept: {scheme.department}
                       </span>
                     </div>
@@ -68,19 +69,19 @@ export const SchemeTracker: React.FC<SchemeTrackerProps> = ({ schemes }) => {
                   </div>
 
                   <div className="flex items-center space-x-4">
-                    <div className="text-right">
-                      <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                    <div className="text-right" title={TERM_TOOLTIPS["Total Scheme Outlay"]}>
+                      <span className="text-[10px] uppercase font-bold text-slate-600 block">
                         Total Scheme Outlay
                       </span>
                       <span className="text-lg font-black text-slate-900">
                         ₹{outlay.toFixed(1)} Cr
                       </span>
                     </div>
-                    <div className="text-right border-l border-slate-200 pl-4">
-                      <span className="text-[10px] uppercase font-bold text-emerald-700 block">
+                    <div className="text-right border-l border-slate-200 pl-4" title={TERM_TOOLTIPS["Current Sanctioned Release"]}>
+                      <span className="text-[10px] uppercase font-bold text-emerald-800 block">
                         Released YTD
                       </span>
-                      <span className="text-lg font-black text-emerald-700">
+                      <span className="text-lg font-black text-emerald-800">
                         ₹{released.toFixed(1)} Cr
                       </span>
                     </div>
@@ -117,8 +118,11 @@ export const SchemeTracker: React.FC<SchemeTrackerProps> = ({ schemes }) => {
                       {scheme.launch_date || "Tracked"}
                     </span>
                   </div>
-                  <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
-                    <span className="text-slate-500 font-medium block">Kotak Banking Solution</span>
+                  <div
+                    className="bg-slate-50 p-3 rounded-lg border border-slate-200"
+                    title={TERM_TOOLTIPS["SNA-SPARSH"]}
+                  >
+                    <span className="text-slate-600 font-medium block">Kotak Banking Solution</span>
                     <span className="font-bold text-red-700 mt-0.5 block">
                       SNA-SPARSH / Single Nodal Account + MahaDBT API
                     </span>
@@ -129,10 +133,10 @@ export const SchemeTracker: React.FC<SchemeTrackerProps> = ({ schemes }) => {
                 {scheme.history && scheme.history.length > 0 && (
                   <div>
                     <h4 className="text-xs font-bold text-slate-900 mb-2 flex items-center space-x-1.5">
-                      <History className="w-3.5 h-3.5 text-slate-500" />
+                      <History className="w-3.5 h-3.5 text-slate-600" />
                       <span>Tranche Allocation Milestones</span>
                     </h4>
-                    <div className="border border-slate-200 rounded-lg overflow-hidden">
+                    <div className="border border-slate-200 rounded-lg overflow-x-auto">
                       <table className="min-w-full text-xs divide-y divide-slate-200">
                         <thead className="bg-slate-50 text-slate-700">
                           <tr>

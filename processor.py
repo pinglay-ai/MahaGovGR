@@ -21,12 +21,14 @@ import hashlib
 import json
 import logging
 import os
+import re
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 from sqlalchemy import func
 
-from ai_extractor import GRExtractor
+from ai_extractor import GRExtractor, detect_pune_entities
 from database import (
     Alert,
     DailyRun,
@@ -38,8 +40,11 @@ from database import (
     OfficerMovement,
     Scheme,
     SchemeAllocation,
+    compute_gr_financials,
     get_session,
     init_db,
+    is_actionable_senior_officer,
+    parse_json_list_field,
     record_ledger_run,
 )
 from ingestion import MahGRsGitHubSource, normalize_gr_code
@@ -52,6 +57,54 @@ _SEVERITY_ORDER = {"RED": 0, "ORANGE": 1, "YELLOW": 2, "GREEN": 3}
 
 def _utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def _is_pdf_starved_stub(g: GRDocument) -> bool:
+    """Identifies JSONL metadata-only rows that missed PDF download on an earlier budget-capped run."""
+    return (
+        (g.verification_confidence or "") == "Verify_PDF"
+        and float(g.current_sanctioned_release_crores or 0.0) == 0.0
+        and not (g.verbatim_financial_proof or "").strip()
+        and (g.raw_text_en or "").startswith("Department: ")
+        and "[PDF_ANALYZED]" not in (g.raw_text_en or "")
+        and (g.source_url or "").lower().endswith(".pdf")
+    )
+
+
+def _format_alert_title(prefix: str, agency_label: str, amt: float, subject: str, max_len: int = 180) -> str:
+    head = f"{prefix} [{agency_label}]: ₹{amt:.2f} Cr — "
+    budget = max(40, max_len - len(head))
+    clean_subj = re.sub(r"\s+", " ", (subject or "").strip())
+    if len(clean_subj) <= budget:
+        return f"{head}{clean_subj}"
+    cut = clean_subj[: budget - 1].rsplit(" ", 1)[0] or clean_subj[: budget - 1]
+    return f"{head}{cut}…"
+
+
+def _canonicalize_scheme_name(raw_name: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (raw_name or "").strip())
+    low = cleaned.lower()
+    if not cleaned:
+        return ""
+    if "uidf" in low or "urban infrastructure development fund" in low:
+        return "Urban Infrastructure Development Fund (UIDF)"
+    if "vaishishtyapurna" in low or "वैशिष्ट्यपूर्ण" in cleaned or "distinctive works" in low:
+        return "Vaishishtyapurna Municipal Development Grant"
+    if (
+        ("basic amenities" in low or "basic infrastructure" in low or "मूलभूत सोई" in cleaned or "मुलभूत सोई" in cleaned)
+        and ("municipal corporation" in low or "महानगरपालिका" in cleaned)
+    ):
+        return "Municipal Corporation Basic Amenities Special Provision"
+    if (
+        "3604" in low
+        or "नागरी सेवा व सुविध" in cleaned
+        or "notified urban civic" in low
+        or ("amenities" in low and ("civic" in low or "urban services" in low))
+    ):
+        return "Urban Local Bodies Civic Services & Amenities Scheme"
+    # Strip trailing parenthetical Marathi/duplicate translations for clean grouping
+    cleaned = re.sub(r"\s*\([^)]*[\u0900-\u097F][^)]*\)\s*$", "", cleaned).strip()
+    return cleaned
 
 
 class GRProcessor:
@@ -132,8 +185,9 @@ class GRProcessor:
             .first()
         )
         last_commit = last_completed.last_commit_hash if last_completed else None
+        existing_rows = self.session.query(GRDocument).all()
         existing_codes: set[str] = {
-            str(r[0]) for r in self.session.query(GRDocument.gr_code).all() if r[0]
+            str(g.gr_code) for g in existing_rows if g.gr_code and not _is_pdf_starved_stub(g)
         }
 
         effective_since = (since_date or "").strip()[:10] or None
@@ -213,95 +267,115 @@ class GRProcessor:
         orange_count = 0
         total_funds = 0.0
         pune_funds = 0.0
+        had_gr_errors = False
         archived_email_codes: List[str] = []
         historical_cutoff = run_date - datetime.timedelta(days=2)
 
-        for gr_raw in gr_records:
-            try:
-                gr_code = normalize_gr_code(
-                    gr_raw.get("gr_code") or gr_raw.get("gr_number"),
-                    fallback_seed=f"{gr_raw.get('source_url', '')}:{gr_raw.get('subject_en', '')}",
-                )
-                gr_raw["gr_code"] = gr_code
-
-                pdf_bytes: Optional[bytes] = gr_raw.get("pdf_bytes")
-                incoming_sha = gr_raw.get("pdf_sha256")
-                if not incoming_sha and pdf_bytes:
-                    incoming_sha = hashlib.sha256(pdf_bytes).hexdigest()
-
-                existing_gr = self.session.query(GRDocument).filter(GRDocument.gr_code == gr_code).first()
-                if existing_gr is not None and (incoming_sha is None or existing_gr.pdf_sha256 == incoming_sha):
-                    skipped_existing += 1
-                    logger.info("Skipping unchanged GR %s (already stored, saving Gemini quota).", gr_code)
-                    continue
-
-                extraction = self.extractor.extract(gr_raw, pdf_bytes=pdf_bytes)
-                gr_doc, alerts = self._save_gr_and_score(
-                    gr_raw=gr_raw,
-                    ext=extraction,
-                    gr_code=gr_code,
-                    pdf_sha256=incoming_sha,
-                    commit_hash=new_commit,
-                    existing_gr=existing_gr,
-                )
-                if gr_doc:
-                    processed_count += 1
-                    rel_cr = float(gr_doc.current_sanctioned_release_crores or 0.0)
-                    total_funds += rel_cr
-                    pune_tags = self._parse_json_list(gr_doc.pune_region_match)
-                    if (gr_doc.pune_relevance_score or 0) >= 70 or pune_tags:
-                        pune_funds += rel_cr
-
-                    for alert in alerts:
-                        if alert.level == "RED":
-                            red_count += 1
-                        elif alert.level == "ORANGE":
-                            orange_count += 1
-
-                    # Prevent multi-week historical backfills from spamming tomorrow's 8:00 AM briefing
-                    if archive_historical_emails and gr_doc.gr_date and gr_doc.gr_date < historical_cutoff:
-                        stamp = _utcnow()
-                        gr_doc.emailed_at = stamp
-                        for alert in alerts:
-                            alert.emailed_at = stamp
-                        self.session.commit()
-                        archived_email_codes.append(gr_code)
-
-                    self._save_officer_transfers_from_extraction(
-                        transfers=extraction.get("officer_transfers") or [],
-                        source_url=gr_doc.source_url or "",
-                        source_type="GAD_GR",
-                        fallback_date=gr_doc.gr_date,
+        try:
+            for gr_raw in gr_records:
+                try:
+                    gr_code = normalize_gr_code(
+                        gr_raw.get("gr_code") or gr_raw.get("gr_number"),
+                        fallback_seed=f"{gr_raw.get('source_url', '')}:{gr_raw.get('subject_en', '')}",
                     )
-            except Exception as exc:
-                self.session.rollback()
-                logger.error("Error processing GR %s: %s", gr_raw.get("gr_code") or gr_raw.get("gr_number"), exc, exc_info=True)
+                    gr_raw["gr_code"] = gr_code
 
-        # Grounded IAS / Commissioner / Collector movement scan (skip during bounded historical range backfills)
-        grounded_count = 0 if (effective_until and effective_until < run_date.isoformat()) else self._ingest_grounded_ias_transfers()
+                    pdf_bytes: Optional[bytes] = gr_raw.get("pdf_bytes")
+                    incoming_sha = gr_raw.get("pdf_sha256")
+                    if not incoming_sha and pdf_bytes:
+                        incoming_sha = hashlib.sha256(pdf_bytes).hexdigest()
 
-        # Refresh Department & Agency metrics from live DB rows
-        self._recalculate_department_and_agency_scores()
+                    existing_gr = self.session.query(GRDocument).filter(GRDocument.gr_code == gr_code).first()
+                    if existing_gr is not None:
+                        is_stub_upgrade = _is_pdf_starved_stub(existing_gr) and pdf_bytes is not None
+                        if not is_stub_upgrade and (incoming_sha is None or existing_gr.pdf_sha256 == incoming_sha):
+                            skipped_existing += 1
+                            logger.info("Skipping unchanged GR %s (already stored, saving Gemini quota).", gr_code)
+                            continue
 
-        effective_tier = (
-            "partial_window"
-            if (effective_until and effective_until < run_date.isoformat())
-            else tier_used
-        )
-        daily_run.status = "Completed"
-        daily_run.end_time = _utcnow()
-        daily_run.ingestion_tier = effective_tier
-        daily_run.grs_processed = processed_count
-        daily_run.red_alerts_count = red_count
-        daily_run.orange_alerts_count = orange_count
-        daily_run.total_fund_tracked_cr = round(total_funds, 2)
-        daily_run.pune_fund_tracked_cr = round(pune_funds, 2)
-        daily_run.log_messages = (
-            f"Completed via {tier_used} (since={effective_since}, until={effective_until or 'today'}): "
-            f"processed={processed_count}, skipped_existing={skipped_existing}, "
-            f"red_alerts={red_count}, archived_historical={len(archived_email_codes)}, grounded_officers={grounded_count}."
-        )
-        self.session.commit()
+                    extraction = self.extractor.extract(gr_raw, pdf_bytes=pdf_bytes)
+                    if pdf_bytes is not None and (gr_raw.get("raw_text_en") or "").startswith("Department: "):
+                        gr_raw["raw_text_en"] = f"{gr_raw['raw_text_en']}\n[PDF_ANALYZED]"
+                    gr_doc, alerts = self._save_gr_and_score(
+                        gr_raw=gr_raw,
+                        ext=extraction,
+                        gr_code=gr_code,
+                        pdf_sha256=incoming_sha,
+                        commit_hash=new_commit,
+                        existing_gr=existing_gr,
+                    )
+                    if gr_doc:
+                        processed_count += 1
+                        ev_rows = self.session.query(FinancialEvent).filter(FinancialEvent.gr_document_id == gr_doc.id).all()
+                        rel_cr, _, _, pune_rel_cr = compute_gr_financials(gr_doc, ev_rows)
+                        total_funds += rel_cr
+                        pune_funds += pune_rel_cr
+
+                        for alert in alerts:
+                            if alert.level == "RED":
+                                red_count += 1
+                            elif alert.level == "ORANGE":
+                                orange_count += 1
+
+                        if archive_historical_emails and gr_doc.gr_date and gr_doc.gr_date < historical_cutoff:
+                            stamp = _utcnow()
+                            gr_doc.emailed_at = stamp
+                            for alert in alerts:
+                                alert.emailed_at = stamp
+                            self.session.commit()
+                            archived_email_codes.append(gr_code)
+
+                        self._save_officer_transfers_from_extraction(
+                            transfers=extraction.get("officer_transfers") or [],
+                            source_url=gr_doc.source_url or "",
+                            source_type="GAD_GR",
+                            fallback_date=gr_doc.gr_date,
+                        )
+                except Exception as exc:
+                    had_gr_errors = True
+                    self.session.rollback()
+                    logger.error(
+                        "Error processing GR %s: %s",
+                        gr_raw.get("gr_code") or gr_raw.get("gr_number"),
+                        exc,
+                        exc_info=True,
+                    )
+
+            grounded_count = (
+                0 if (effective_until and effective_until < run_date.isoformat()) else self._ingest_grounded_ias_transfers()
+            )
+            self._recalculate_department_and_agency_scores()
+
+            effective_tier = (
+                "partial_window"
+                if (
+                    tier_used == "partial_window"
+                    or had_gr_errors
+                    or (effective_until and effective_until < run_date.isoformat())
+                )
+                else tier_used
+            )
+            daily_run.status = "Completed"
+            daily_run.end_time = _utcnow()
+            daily_run.ingestion_tier = effective_tier
+            daily_run.grs_processed = processed_count
+            daily_run.red_alerts_count = red_count
+            daily_run.orange_alerts_count = orange_count
+            daily_run.total_fund_tracked_cr = round(total_funds, 2)
+            daily_run.pune_fund_tracked_cr = round(pune_funds, 2)
+            daily_run.log_messages = (
+                f"Completed via {effective_tier} (since={effective_since}, until={effective_until or 'today'}): "
+                f"processed={processed_count}, skipped_existing={skipped_existing}, "
+                f"red_alerts={red_count}, archived_historical={len(archived_email_codes)}, grounded_officers={grounded_count}."
+            )
+            self.session.commit()
+        except Exception as crash_exc:
+            self.session.rollback()
+            daily_run.status = "Failed"
+            daily_run.end_time = _utcnow()
+            daily_run.error_detail = str(crash_exc)[:500]
+            self.session.commit()
+            raise
 
         if archived_email_codes:
             record_ledger_run(
@@ -392,7 +466,7 @@ class GRProcessor:
         gr_doc.gr_date = gr_date
         gr_doc.department_id = dept.id
         gr_doc.subject_en = str(ext.get("subject") or gr_raw.get("subject_en") or f"Resolution {gr_code}")
-        gr_doc.subject_mr = str(gr_raw.get("subject_mr") or "")
+        gr_doc.subject_mr = str(ext.get("subject_mr") or gr_raw.get("subject_mr") or gr_doc.subject_mr or "")
         gr_doc.raw_text_en = str(gr_raw.get("raw_text_en") or "")
         gr_doc.raw_text_mr = str(gr_raw.get("raw_text_mr") or "")
         gr_doc.file_path = str(gr_raw.get("file_path") or "")
@@ -441,15 +515,27 @@ class GRProcessor:
                     ev_amt = round(float(ev.get("amount_cr") or 0.0) * scale, 4)
                     if ev_amt <= 0:
                         continue
-                    pune_comp = ev_amt if is_pune else (round(ev_amt * 0.2, 4) if gr_doc.pune_relevance_score >= 30 else 0.0)
+                    ev_agency = str(ev.get("agency") or (pune_matches[0] if pune_matches else dept.name_en))
+                    ev_pune_hits = detect_pune_entities(ev_agency)
+                    ev_is_pune = bool(
+                        ev_pune_hits
+                        or "pune" in ev_agency.lower()
+                        or "पुणे" in ev_agency
+                        or (len(events_data) == 1 and is_pune)
+                    )
+                    pune_comp = (
+                        ev_amt
+                        if ev_is_pune
+                        else (round(ev_amt * 0.2, 4) if (not pune_matches and gr_doc.pune_relevance_score >= 30) else 0.0)
+                    )
                     self.session.add(
                         FinancialEvent(
                             gr_document_id=gr_doc.id,
                             amount_cr=ev_amt,
                             event_type=str(ev.get("type") or primary_type),
-                            agency_name=str(ev.get("agency") or (pune_matches[0] if pune_matches else dept.name_en)),
+                            agency_name=ev_agency,
                             purpose=gr_doc.subject_en[:200],
-                            is_pune_related=is_pune,
+                            is_pune_related=ev_is_pune,
                             pune_component_cr=pune_comp,
                         )
                     )
@@ -467,18 +553,37 @@ class GRProcessor:
                     )
                 )
 
-        if gr_doc.scheme_name and (outlay_cr > 0 or release_cr > 0):
+        clean_scheme_name = _canonicalize_scheme_name(gr_doc.scheme_name or "")
+        gr_doc.scheme_name = clean_scheme_name
+        if clean_scheme_name and (outlay_cr > 0 or release_cr > 0):
             self._track_scheme(gr_doc, dept, outlay_cr=outlay_cr, release_cr=release_cr)
+        else:
+            self.session.query(SchemeAllocation).filter(SchemeAllocation.gr_document_id == gr_doc.id).delete()
 
+        # Reconcile alerts so re-scored GRs (e.g. Administrative Approval = 0 Cr) drop obsolete alerts cleanly
         new_alerts: List[Alert] = []
         evaluated = self._evaluate_alerts(gr_doc, dept, pune_matches)
+        wanted_levels = {c.level for c in evaluated}
+        for stale_al in self.session.query(Alert).filter(Alert.gr_document_id == gr_doc.id).all():
+            if stale_al.level not in wanted_levels:
+                self.session.delete(stale_al)
+
         for cand_alert in evaluated:
             existing_alert = (
                 self.session.query(Alert)
                 .filter(Alert.gr_document_id == gr_doc.id, Alert.level == cand_alert.level)
                 .first()
             )
-            if not existing_alert:
+            if existing_alert:
+                existing_alert.title = cand_alert.title
+                existing_alert.summary = cand_alert.summary
+                existing_alert.action_required = cand_alert.action_required
+                existing_alert.recommended_banking_product = cand_alert.recommended_banking_product
+                existing_alert.amount_cr = cand_alert.amount_cr
+                existing_alert.pune_score = cand_alert.pune_score
+                existing_alert.banking_opportunity_score = cand_alert.banking_opportunity_score
+                existing_alert.is_pune_lead = cand_alert.is_pune_lead
+            else:
                 self.session.add(cand_alert)
                 new_alerts.append(cand_alert)
 
@@ -519,48 +624,58 @@ class GRProcessor:
         outlay_cr: float,
         release_cr: float,
     ) -> None:
-        scheme = self.session.query(Scheme).filter(Scheme.name_en == gr_doc.scheme_name).first()
+        clean_name = _canonicalize_scheme_name(gr_doc.scheme_name or "")
+        scheme = (
+            self.session.query(Scheme)
+            .filter(func.lower(Scheme.name_en) == clean_name.lower())
+            .first()
+        )
         is_pune = gr_doc.pune_relevance_score >= 70
         if not scheme:
             scheme = Scheme(
-                name_en=gr_doc.scheme_name,
+                name_en=clean_name,
                 department_id=dept.id,
                 is_new=gr_doc.is_new_scheme,
                 launch_date=gr_doc.gr_date,
-                total_allocation_cr=outlay_cr or release_cr,
+                total_allocation_cr=max(outlay_cr, release_cr),
                 current_fy_released_cr=release_cr,
                 coverage_scope="Pune Region" if is_pune else "Statewide",
             )
             self.session.add(scheme)
             self.session.flush()
-        else:
-            existing_alloc = (
-                self.session.query(SchemeAllocation)
-                .filter(SchemeAllocation.scheme_id == scheme.id, SchemeAllocation.gr_document_id == gr_doc.id)
-                .first()
-            )
-            if not existing_alloc:
-                scheme.total_allocation_cr = max(float(scheme.total_allocation_cr or 0.0), outlay_cr)
-                scheme.current_fy_released_cr = float(scheme.current_fy_released_cr or 0.0) + release_cr
 
-        existing_milestone = (
+        fy = f"{gr_doc.gr_date.year}-{str(gr_doc.gr_date.year + 1)[-2:]}"
+        milestone = (
             self.session.query(SchemeAllocation)
             .filter(SchemeAllocation.scheme_id == scheme.id, SchemeAllocation.gr_document_id == gr_doc.id)
             .first()
         )
-        if not existing_milestone:
-            fy = f"{gr_doc.gr_date.year}-{str(gr_doc.gr_date.year + 1)[-2:]}"
+        alloc_val = max(outlay_cr, release_cr)
+        if milestone:
+            milestone.financial_year = fy
+            milestone.allocation_amount_cr = alloc_val
+            milestone.release_amount_cr = release_cr
+            milestone.allocation_type = "New Launch" if gr_doc.is_new_scheme else (gr_doc.document_type or "Tranche")
+            milestone.districts_covered = "Pune Division" if is_pune else "Statewide"
+        else:
             self.session.add(
                 SchemeAllocation(
                     scheme_id=scheme.id,
                     gr_document_id=gr_doc.id,
                     financial_year=fy,
-                    allocation_amount_cr=outlay_cr or release_cr,
+                    allocation_amount_cr=alloc_val,
                     release_amount_cr=release_cr,
                     allocation_type="New Launch" if gr_doc.is_new_scheme else (gr_doc.document_type or "Tranche"),
                     districts_covered="Pune Division" if is_pune else "Statewide",
                 )
             )
+        self.session.flush()
+
+        all_allocs = self.session.query(SchemeAllocation).filter(SchemeAllocation.scheme_id == scheme.id).all()
+        sum_released = round(sum(float(a.release_amount_cr or 0.0) for a in all_allocs), 4)
+        max_alloc = max([float(a.allocation_amount_cr or 0.0) for a in all_allocs] + [outlay_cr, sum_released])
+        scheme.current_fy_released_cr = sum_released
+        scheme.total_allocation_cr = round(max(float(scheme.total_allocation_cr or 0.0), max_alloc, sum_released), 4)
 
     def _evaluate_alerts(
         self,
@@ -576,6 +691,12 @@ class GRProcessor:
         pune = int(gr_doc.pune_relevance_score or 0)
         is_pune_lead = bool(pune >= 70 or pune_matches)
         product = gr_doc.kotak_gbd_product or "Single Nodal Account"
+        agency_tag = pune_matches[0] if pune_matches else (dept.code or "STATE")
+        default_rm = (
+            "Rahul Deshmukh (Zonal Head Pune)"
+            if is_pune_lead
+            else "Amitabh Sen (Head GBD Mumbai)"
+        )
 
         thresholds = self.config.get("alerts", {}).get("thresholds", {})
         red_min_cr = float(thresholds.get("red_min_fund_release_cr", 50.0))
@@ -596,7 +717,7 @@ class GRProcessor:
                 Alert(
                     gr_document_id=gr_doc.id,
                     level="RED",
-                    title=f"🚨 RED ALERT: ₹{amt:.2f} Cr — {gr_doc.subject_en[:110]}",
+                    title=_format_alert_title("🚨 RED ALERT", agency_tag, amt, gr_doc.subject_en),
                     summary=f"{'; '.join(red_reasons)}. Dept: {dept.name_en}.",
                     action_required=(
                         f"ACTION TODAY: Kotak GBD RM must engage {pune_matches[0] if pune_matches else dept.name_en} "
@@ -607,6 +728,7 @@ class GRProcessor:
                     pune_score=pune,
                     banking_opportunity_score=gr_doc.banking_opportunity_score,
                     is_pune_lead=is_pune_lead,
+                    assigned_to_rm=default_rm,
                 )
             ]
 
@@ -615,7 +737,7 @@ class GRProcessor:
                 Alert(
                     gr_document_id=gr_doc.id,
                     level="ORANGE",
-                    title=f"⚡ HIGH PRIORITY: ₹{amt:.2f} Cr — {gr_doc.subject_en[:110]}",
+                    title=_format_alert_title("⚡ HIGH PRIORITY", agency_tag, amt, gr_doc.subject_en),
                     summary=f"Verified release of ₹{amt:.2f} Cr in {dept.name_en} (Pune Score: {pune}/100).",
                     action_required=f"Initiate RM outreach within 48 hours to pitch {product}.",
                     recommended_banking_product=product,
@@ -623,6 +745,7 @@ class GRProcessor:
                     pune_score=pune,
                     banking_opportunity_score=gr_doc.banking_opportunity_score,
                     is_pune_lead=is_pune_lead,
+                    assigned_to_rm=default_rm,
                 )
             ]
 
@@ -631,7 +754,7 @@ class GRProcessor:
                 Alert(
                     gr_document_id=gr_doc.id,
                     level="YELLOW",
-                    title=f"📋 MONITORING: ₹{amt:.2f} Cr — {gr_doc.subject_en[:110]}",
+                    title=_format_alert_title("📋 MONITORING", agency_tag, amt, gr_doc.subject_en),
                     summary=f"Sanctioned release of ₹{amt:.2f} Cr under {dept.name_en}.",
                     action_required=f"Track disbursement schedule and position {product}.",
                     recommended_banking_product=product,
@@ -639,6 +762,7 @@ class GRProcessor:
                     pune_score=pune,
                     banking_opportunity_score=gr_doc.banking_opportunity_score,
                     is_pune_lead=is_pune_lead,
+                    assigned_to_rm=default_rm,
                 )
             ]
 
@@ -662,6 +786,9 @@ class GRProcessor:
 
             eff_url = str(item.get("source_url") or source_url or "").strip()
             t_date = self._parse_date(item.get("transfer_date")) if item.get("transfer_date") else fallback_date
+            cadre_val = str(item.get("cadre") or "IAS").strip()
+            if not is_actionable_senior_officer(cadre_val, new_desig, transfer_date=t_date):
+                continue
             is_pune = bool(
                 item.get("is_pune_relevant")
                 or any(k in f"{new_desig} {item.get('new_location', '')}".lower() for k in ("pune", "pmc", "pcmc", "pmrda", "sarthi"))
@@ -738,6 +865,15 @@ class GRProcessor:
         )
 
     def _recalculate_department_and_agency_scores(self) -> None:
+        # Prune orphaned schemes whose GR allocations were zeroed out or deleted
+        for sch in self.session.query(Scheme).all():
+            if str(sch.code or "").startswith("DEMO-"):
+                continue
+            alloc_cnt = self.session.query(SchemeAllocation).filter(SchemeAllocation.scheme_id == sch.id).count()
+            if alloc_cnt == 0:
+                self.session.delete(sch)
+        self.session.flush()
+
         all_grs = self.session.query(GRDocument).all()
         grs_by_dept: Dict[int, List[GRDocument]] = {}
         for g in all_grs:
@@ -745,8 +881,8 @@ class GRProcessor:
 
         for dept in self.session.query(Department).all():
             d_grs = grs_by_dept.get(dept.id, [])
-            released_cr = sum(float(g.current_sanctioned_release_crores or 0.0) for g in d_grs)
-            pune_grs = [g for g in d_grs if (g.pune_relevance_score or 0) >= 70]
+            released_cr = sum(compute_gr_financials(g)[0] for g in d_grs)
+            pune_grs = [g for g in d_grs if compute_gr_financials(g)[2]]
             dept.current_fy_allocation_cr = round(released_cr, 2)
             dept.active_schemes_count = self.session.query(Scheme).filter(Scheme.department_id == dept.id).count()
             score = (
@@ -757,16 +893,29 @@ class GRProcessor:
             )
             dept.department_score = round(min(100.0, score), 1)
 
-        # Sync Pune agency totals from live matched GRs
+        # Sync Pune agency totals from canonical tags & events (disambiguating MIDCs vs Municipal Councils)
+        canon_by_agency_code = {
+            "PMC": "PMC",
+            "PCMC": "PCMC",
+            "PMRDA": "PMRDA",
+            "PUNE_ZP": "ZP Pune",
+            "MAHA_METRO_PUNE": "MahaMetro Pune",
+            "SARTHI_PUNE": "SARTHI Pune",
+            "PUNE_SMART_CITY": "Pune Smart City",
+            "MIDC_HINJAWADI": "MIDC Hinjawadi",
+            "MIDC_CHAKAN": "MIDC Chakan",
+            "MIDC_RANJANGAON": "MIDC Ranjangaon",
+            "MIDC_TALEGAON": "MIDC Talegaon",
+        }
         agencies = self.session.query(ImplementingAgency).all()
         for ag in agencies:
+            canon_tag = canon_by_agency_code.get((ag.code or "").upper(), "")
             ag_name_low = (ag.name or "").lower()
-            ag_code_low = (ag.code or "").lower().replace("_", " ")
             matched_flow = 0.0
             for g in all_grs:
-                tags_low = " ".join(self._parse_json_list(g.pune_region_match)).lower()
-                if (ag_code_low and ag_code_low in tags_low) or (ag_name_low and ag_name_low in tags_low):
-                    matched_flow += float(g.current_sanctioned_release_crores or 0.0)
+                tags = parse_json_list_field(g.pune_region_match)
+                if (canon_tag and canon_tag in tags) or (ag_name_low and any(ag_name_low in t.lower() for t in tags)):
+                    matched_flow += compute_gr_financials(g)[0]
             ag.total_fund_flow_cr = round(matched_flow, 2)
 
         self.session.commit()
@@ -781,18 +930,6 @@ class GRProcessor:
             except ValueError:
                 pass
         return datetime.date.today()
-
-    @staticmethod
-    def _parse_json_list(raw: Optional[str]) -> List[str]:
-        if not raw:
-            return []
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, list):
-                return [str(x) for x in parsed if x]
-        except Exception:
-            pass
-        return []
 
 
 if __name__ == "__main__":
@@ -857,3 +994,4 @@ if __name__ == "__main__":
         IntelligenceEmailGenerator(mode="production").send_connectivity_alert(
             str(summary.get("error_detail") or "Live Maharashtra GR ingestion failed across all tiers.")
         )
+        sys.exit(1)

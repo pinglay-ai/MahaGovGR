@@ -254,6 +254,7 @@ export const DailyEmailPreview: React.FC<DailyEmailPreviewProps> = ({
             <div className="p-4 bg-slate-100">
               <iframe
                 title="Email Briefing Preview"
+                sandbox="allow-popups allow-popups-to-escape-sandbox"
                 srcDoc={emailData.html}
                 className="w-full h-[650px] bg-white rounded-lg border border-slate-300 shadow-xs"
               />

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 import datetime
 import hashlib
@@ -16,11 +17,12 @@ from typing import Any, Callable, Iterator, Optional
 
 import requests
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from sqlalchemy.orm import defer
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -40,9 +42,12 @@ from database import (  # noqa: E402
     OfficerMovement,
     Scheme,
     SchemeAllocation,
+    compute_gr_financials,
     get_session,
     get_storage_backend_name,
     init_db,
+    is_actionable_senior_officer,
+    parse_json_list_field,
 )
 from email_generator import IntelligenceEmailGenerator  # noqa: E402
 from processor import GRProcessor  # noqa: E402
@@ -104,22 +109,22 @@ _PUNE_AGENCY_META: dict[str, tuple[tuple[str, ...], str, str]] = {
         "CEO, Pune Smart City SPV",
     ),
     "MIDC_HINJAWADI": (
-        ("hinjawadi", "hinjewadi", "midc hinjawadi"),
+        ("midc hinjawadi", "midc hinjewadi", "rajiv gandhi infotech"),
         "IT Park Infrastructure Escrow & Utility CMS",
         "Regional Officer, MIDC Hinjawadi",
     ),
     "MIDC_CHAKAN": (
-        ("chakan", "midc chakan"),
+        ("midc chakan", "chakan industrial"),
         "Auto Cluster Industrial Escrow & Land Allotment CMS",
         "Regional Officer, MIDC Chakan",
     ),
     "MIDC_RANJANGAON": (
-        ("ranjangaon", "midc ranjangaon"),
+        ("midc ranjangaon", "ranjangaon five-star", "ranjangaon industrial"),
         "Industrial Corridor Escrow & Vendor Payouts",
         "Regional Officer, MIDC Ranjangaon",
     ),
     "MIDC_TALEGAON": (
-        ("talegaon", "midc talegaon"),
+        ("midc talegaon", "talegaon industrial"),
         "Industrial Phase Expansion Escrow & CASA Float",
         "Regional Officer, MIDC Talegaon",
     ),
@@ -127,19 +132,21 @@ _PUNE_AGENCY_META: dict[str, tuple[tuple[str, ...], str, str]] = {
 
 app = FastAPI(
     title="Maharashtra Government Business Intelligence Monitor — Kotak GBD",
-    version="2.1.0",
+    version="2.2.0",
 )
 
 ACTION_SESSION_COOKIE = "kotak_gbd_action_session"
 ACTION_SESSION_TTL_SECONDS = 7 * 24 * 3600
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_cors_origins = [o.strip() for o in (os.getenv("CORS_ORIGINS") or "").split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Kotak-Data-Mode", "X-Kotak-Pin"],
+    )
 
 
 class AlertUpdatePayload(BaseModel):
@@ -160,8 +167,16 @@ def _is_pin_gate_enabled() -> bool:
     return bool(_configured_passcode())
 
 
+def _session_signing_key(passcode: str) -> bytes:
+    secret = (os.getenv("SESSION_SECRET") or "").strip()
+    if not secret:
+        srv_salt = (os.getenv("TURSO_AUTH_TOKEN") or os.getenv("RESEND_API_KEY") or "local-dev-salt")[:24]
+        secret = f"kotak-gbd-action-v2:{srv_salt}"
+    return hmac.new(secret.encode("utf-8"), passcode.encode("utf-8"), hashlib.sha256).digest()
+
+
 def _sign_action_token(passcode: str, exp: int) -> str:
-    key = hashlib.sha256(f"kotak-gbd-action-v1:{passcode}".encode("utf-8")).digest()
+    key = _session_signing_key(passcode)
     sig = hmac.new(key, f"unlock:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{exp}.{sig}"
 
@@ -195,9 +210,12 @@ def has_valid_action_session(request: Request) -> bool:
 
 
 def require_email_pin(request: Request) -> None:
-    """Keeps dashboard tabs, Demo toggle, and Live AI Analyzer frictionless for sprint judges while gating outbound email dispatch."""
+    """Fails closed unless TEAM_ACCESS_PASSCODE is configured and unlocked."""
     if not _is_pin_gate_enabled():
-        return
+        raise HTTPException(
+            status_code=503,
+            detail="TEAM_ACCESS_PASSCODE must be configured on the server before live email dispatch is permitted.",
+        )
     if not has_valid_action_session(request):
         raise HTTPException(
             status_code=401,
@@ -235,9 +253,16 @@ def open_session(mode: str) -> Iterator[Any]:
 
 
 def _client_ip(request: Request) -> str:
-    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if xff:
-        return xff
+    if os.getenv("VERCEL"):
+        vff = (request.headers.get("x-vercel-forwarded-for") or "").split(",")[-1].strip()
+        if vff:
+            return vff
+    if os.getenv("K_SERVICE"):
+        xff_parts = [p.strip() for p in (request.headers.get("x-forwarded-for") or "").split(",") if p.strip()]
+        if len(xff_parts) >= 2:
+            return xff_parts[-2]
+        if len(xff_parts) == 1:
+            return xff_parts[0]
     return request.client.host if request.client else "unknown"
 
 
@@ -245,6 +270,10 @@ def _enforce_rate_limit(request: Request, bucket: str, max_calls: int, window_se
     now = time.monotonic()
     key = (bucket, _client_ip(request))
     with _CACHE_LOCK:
+        if len(_RATE_BUCKETS) > 2048:
+            stale_cutoff = now - 600.0
+            for k in [k for k, dq in _RATE_BUCKETS.items() if not dq or dq[-1] <= stale_cutoff]:
+                _RATE_BUCKETS.pop(k, None)
         q = _RATE_BUCKETS.setdefault(key, deque())
         cutoff = now - window_sec
         while q and q[0] <= cutoff:
@@ -281,48 +310,6 @@ def _invalidate_read_cache(mode: Optional[str] = None) -> None:
                 _READ_CACHE.pop(k, None)
 
 
-def _parse_pune_matches(raw: Any) -> list[str]:
-    if not raw:
-        return []
-    if isinstance(raw, list):
-        return [str(x).strip() for x in raw if str(x).strip()]
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            return []
-        if text.startswith("["):
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, list):
-                    return [str(x).strip() for x in parsed if str(x).strip()]
-            except Exception:
-                pass
-        return [part.strip() for part in text.split(",") if part.strip()]
-    return []
-
-
-def _effective_release_cr(gr: GRDocument) -> float:
-    doc_type = (getattr(gr, "document_type", None) or "").lower()
-    rel = getattr(gr, "current_sanctioned_release_crores", None)
-    if any(k in doc_type for k in ("corrigendum", "shuddhipatrak", "policy circular", "transfer")):
-        return float(rel or 0.0)
-    if rel is not None and float(rel) > 0.0:
-        return float(rel)
-    return float(getattr(gr, "total_amount_cr", 0.0) or 0.0)
-
-
-def _effective_outlay_cr(gr: GRDocument) -> float:
-    outlay = float(getattr(gr, "total_scheme_outlay_crores", 0.0) or 0.0)
-    rel = _effective_release_cr(gr)
-    return outlay if outlay > 0.0 else rel
-
-
-def _is_pune_gr(gr: GRDocument) -> bool:
-    if int(getattr(gr, "pune_relevance_score", 0) or 0) >= 70:
-        return True
-    return len(_parse_pune_matches(getattr(gr, "pune_region_match", None))) > 0
-
-
 def _confidence_pct(gr: GRDocument) -> float:
     val = float(getattr(gr, "ai_confidence", 0.0) or 0.0)
     return val if val > 1.0 else val * 100.0
@@ -356,8 +343,9 @@ def _serialize_gr(
 ) -> dict[str, Any]:
     dept = dept_map.get(gr.department_id)
     events = events_by_gr.get(gr.id, [])
-    release_cr = round(_effective_release_cr(gr), 2)
-    outlay_cr = round(float(getattr(gr, "total_scheme_outlay_crores", 0.0) or 0.0), 2)
+    rel_val, outlay_val, _, _ = compute_gr_financials(gr, events)
+    release_cr = round(rel_val, 2)
+    outlay_cr = round(outlay_val, 2)
     return {
         "id": gr.id,
         "gr_code": getattr(gr, "gr_code", None) or gr.gr_number,
@@ -384,7 +372,7 @@ def _serialize_gr(
         "verbatim_financial_proof": getattr(gr, "verbatim_financial_proof", None) or "",
         "proof_page_number": getattr(gr, "proof_page_number", None),
         "kotak_gbd_product": getattr(gr, "kotak_gbd_product", None) or "",
-        "pune_region_match": _parse_pune_matches(getattr(gr, "pune_region_match", None)),
+        "pune_region_match": parse_json_list_field(getattr(gr, "pune_region_match", None)),
         "reasoning_fact": gr.reasoning_fact or "",
         "reasoning_inference": gr.reasoning_inference or "",
         "reasoning_prediction": gr.reasoning_prediction or "",
@@ -423,7 +411,8 @@ def _serialize_alert(alert: Alert, gr_map: dict[int, GRDocument]) -> dict[str, A
         "banking_opportunity_score": int(alert.banking_opportunity_score or 0),
         "is_pune_lead": bool(alert.is_pune_lead),
         "status": alert.status or "New",
-        "assigned_to_rm": alert.assigned_to_rm or "Rahul Deshmukh (Zonal Head Pune)",
+        "assigned_to_rm": alert.assigned_to_rm
+        or ("Rahul Deshmukh (Zonal Head Pune)" if alert.is_pune_lead else "Amitabh Sen (Head GBD Mumbai)"),
         "triggered_at": (
             alert.triggered_at.isoformat()
             if alert.triggered_at
@@ -470,7 +459,8 @@ def get_auth_session(request: Request) -> dict[str, Any]:
     }
 
 
-def _handle_unlock(payload: PasscodePayload, request: Request, response: Response) -> dict[str, Any]:
+async def _handle_unlock(payload: PasscodePayload, request: Request, response: Response) -> dict[str, Any]:
+    _enforce_rate_limit(request, "auth_unlock", max_calls=5, window_sec=300.0)
     if not _is_pin_gate_enabled():
         return {"unlocked": True, "pin_required": False}
     passcode = _configured_passcode()
@@ -478,11 +468,11 @@ def _handle_unlock(payload: PasscodePayload, request: Request, response: Respons
         raise HTTPException(status_code=503, detail="TEAM_ACCESS_PASSCODE is not configured on this server.")
     candidate = (payload.passcode or "").strip()
     if not candidate or not hmac.compare_digest(candidate, passcode):
-        time.sleep(0.25)
+        await asyncio.sleep(0.25)
         raise HTTPException(status_code=401, detail="Incorrect Kotak GBD Team Passcode.")
     exp = int(time.time()) + ACTION_SESSION_TTL_SECONDS
     token = _sign_action_token(passcode, exp)
-    is_secure = bool(os.getenv("VERCEL")) or request.url.scheme == "https"
+    is_secure = bool(os.getenv("VERCEL") or os.getenv("K_SERVICE")) or request.url.scheme == "https"
     response.set_cookie(
         key=ACTION_SESSION_COOKIE,
         value=token,
@@ -496,13 +486,13 @@ def _handle_unlock(payload: PasscodePayload, request: Request, response: Respons
 
 
 @app.post("/api/auth/unlock")
-def unlock_actions(payload: PasscodePayload, request: Request, response: Response) -> dict[str, Any]:
-    return _handle_unlock(payload, request, response)
+async def unlock_actions(payload: PasscodePayload, request: Request, response: Response) -> dict[str, Any]:
+    return await _handle_unlock(payload, request, response)
 
 
 @app.post("/api/auth/login")
-def login_actions_alias(payload: PasscodePayload, request: Request, response: Response) -> dict[str, Any]:
-    return _handle_unlock(payload, request, response)
+async def login_actions_alias(payload: PasscodePayload, request: Request, response: Response) -> dict[str, Any]:
+    return await _handle_unlock(payload, request, response)
 
 
 @app.post("/api/auth/logout")
@@ -518,25 +508,43 @@ def get_summary(request: Request) -> dict[str, Any]:
     def _load_base() -> dict[str, Any]:
         with open_session(mode) as session:
             dept_map = {d.id: d for d in session.query(Department).all()}
-            grs = session.query(GRDocument).all()
+            grs = (
+                session.query(GRDocument)
+                .options(defer(GRDocument.raw_text_en), defer(GRDocument.raw_text_mr))
+                .all()
+            )
             events_by_gr: dict[int, list[FinancialEvent]] = {}
             for ev in session.query(FinancialEvent).all():
                 events_by_gr.setdefault(ev.gr_document_id, []).append(ev)
 
             alerts = session.query(Alert).all()
-            officers_count = session.query(OfficerMovement).count()
+            officer_map = {o.id: o for o in session.query(Officer).all()}
+            all_movements = session.query(OfficerMovement).all()
+            if mode == "production":
+                officers_count = sum(
+                    1
+                    for m in all_movements
+                    if is_actionable_senior_officer(
+                        (officer_map.get(m.officer_id).cadre if m.officer_id in officer_map else "IAS"),
+                        m.new_designation,
+                        transfer_date=m.transfer_date,
+                    )
+                )
+            else:
+                officers_count = len(all_movements)
             schemes_count = session.query(Scheme).count()
             last_run = session.query(DailyRun).order_by(DailyRun.id.desc()).first()
 
-            total_funds_cr = round(sum(_effective_release_cr(g) for g in grs), 2)
-            total_outlay_cr = round(sum(_effective_outlay_cr(g) for g in grs), 2)
-            pune_pipeline_cr = round(sum(_effective_release_cr(g) for g in grs if _is_pune_gr(g)), 2)
+            fin_rows = [compute_gr_financials(g, events_by_gr.get(g.id)) for g in grs]
+            total_funds_cr = round(sum(r[0] for r in fin_rows), 2)
+            total_outlay_cr = round(sum(r[1] for r in fin_rows), 2)
+            pune_pipeline_cr = round(sum(r[3] for r in fin_rows), 2)
             red_count = sum(1 for a in alerts if a.level == "RED")
             orange_count = sum(1 for a in alerts if a.level == "ORANGE")
             avg_conf = int(round(sum(_confidence_pct(g) for g in grs) / len(grs))) if grs else 0
 
             dept_totals: dict[int, dict[str, Any]] = {}
-            for g in grs:
+            for g, (rel, _, _, pune_rel) in zip(grs, fin_rows):
                 dept = dept_map.get(g.department_id)
                 code = dept.code if dept else "GEN"
                 label = f"{dept.name_en} ({code})" if dept else "General Administration (GEN)"
@@ -544,11 +552,8 @@ def get_summary(request: Request) -> dict[str, Any]:
                     g.department_id,
                     {"name": label, "code": code, "amount": 0.0, "pune": 0.0},
                 )
-                rel = _effective_release_cr(g)
                 bucket["amount"] += rel
-                if _is_pune_gr(g):
-                    ev_pune = sum(float(e.pune_component_cr or 0.0) for e in events_by_gr.get(g.id, []))
-                    bucket["pune"] += ev_pune if 0.0 < ev_pune <= rel else rel
+                bucket["pune"] += pune_rel
 
             department_breakdown = [
                 {
@@ -597,7 +602,12 @@ def get_alerts(request: Request) -> list[dict[str, Any]]:
 
     def _load() -> list[dict[str, Any]]:
         with open_session(mode) as session:
-            gr_map = {g.id: g for g in session.query(GRDocument).all()}
+            gr_map = {
+                g.id: g
+                for g in session.query(GRDocument)
+                .options(defer(GRDocument.raw_text_en), defer(GRDocument.raw_text_mr))
+                .all()
+            }
             alerts = session.query(Alert).all()
             alerts.sort(
                 key=lambda a: (
@@ -618,17 +628,23 @@ def update_alert(
     request: Request,
 ) -> dict[str, Any]:
     mode = resolve_mode(request)
-    unlocked = has_valid_action_session(request)
+    if mode == "production":
+        if not _is_pin_gate_enabled():
+            raise HTTPException(
+                status_code=503,
+                detail="TEAM_ACCESS_PASSCODE must be configured on the server to modify Live Production alerts.",
+            )
+        if not has_valid_action_session(request):
+            raise HTTPException(
+                status_code=401,
+                detail="Kotak GBD Team Passcode required to update Live Production alerts.",
+            )
 
     cleaned_rm: Optional[str] = None
     if payload.assigned_to_rm is not None:
         cleaned_rm = payload.assigned_to_rm.strip()[:80]
-        if mode == "production" and _is_pin_gate_enabled() and not unlocked:
-            if cleaned_rm not in _ALLOWED_PUBLIC_RMS:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Team Passcode required to set custom RM text in Live Production.",
-                )
+        if mode == "production" and cleaned_rm not in _ALLOWED_PUBLIC_RMS:
+            raise HTTPException(status_code=400, detail="Selected RM is not in the authorized GBD roster.")
 
     cleaned_status: Optional[str] = None
     if payload.status is not None:
@@ -658,7 +674,11 @@ def update_alert(
 
 
 @app.get("/api/intelligence/grs")
-def get_grs(request: Request) -> list[dict[str, Any]]:
+def get_grs(
+    request: Request,
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> list[dict[str, Any]]:
     mode = resolve_mode(request)
 
     def _load() -> list[dict[str, Any]]:
@@ -671,14 +691,15 @@ def get_grs(request: Request) -> list[dict[str, Any]]:
             grs.sort(
                 key=lambda g: (
                     g.gr_date.isoformat() if hasattr(g.gr_date, "isoformat") else str(g.gr_date or ""),
-                    _effective_release_cr(g),
+                    compute_gr_financials(g, events_by_gr.get(g.id))[0],
                     g.id or 0,
                 ),
                 reverse=True,
             )
             return [_serialize_gr(g, dept_map, events_by_gr) for g in grs]
 
-    return _cached_read("grs", mode, _load)
+    all_serialized = _cached_read("grs", mode, _load)
+    return all_serialized[offset : offset + limit]
 
 
 @app.get("/api/intelligence/pune")
@@ -692,13 +713,28 @@ def get_pune_watch(request: Request) -> dict[str, Any]:
             for ev in session.query(FinancialEvent).all():
                 events_by_gr.setdefault(ev.gr_document_id, []).append(ev)
             all_grs = session.query(GRDocument).all()
-            pune_gr_models = [g for g in all_grs if _is_pune_gr(g)]
-            pune_gr_models.sort(key=lambda g: (_effective_release_cr(g), g.id or 0), reverse=True)
+            fin_by_gr = {g.id: compute_gr_financials(g, events_by_gr.get(g.id)) for g in all_grs}
+            pune_gr_models = [g for g in all_grs if fin_by_gr[g.id][2]]
+            pune_gr_models.sort(key=lambda g: (fin_by_gr[g.id][0], g.id or 0), reverse=True)
 
+            canon_tag_by_code = {
+                "PMC": "PMC",
+                "PCMC": "PCMC",
+                "PMRDA": "PMRDA",
+                "MAHA_METRO_PUNE": "MahaMetro Pune",
+                "SARTHI_PUNE": "SARTHI Pune",
+                "PUNE_ZP": "ZP Pune",
+                "PUNE_SMART_CITY": "Pune Smart City",
+                "MIDC_HINJAWADI": "MIDC Hinjawadi",
+                "MIDC_CHAKAN": "MIDC Chakan",
+                "MIDC_RANJANGAON": "MIDC Ranjangaon",
+                "MIDC_TALEGAON": "MIDC Talegaon",
+            }
             agencies = session.query(ImplementingAgency).filter(ImplementingAgency.is_pune_region.is_(True)).all()
             target_agencies: list[dict[str, Any]] = []
             for ag in agencies:
                 code = (ag.code or "").upper()
+                canon_tag = canon_tag_by_code.get(code, "")
                 aliases, product_focus, contact_role = _PUNE_AGENCY_META.get(
                     code,
                     ((ag.name.lower(),), "Single Nodal Account (SNA) & Institutional Escrow", f"Head of Office, {ag.name}"),
@@ -718,13 +754,17 @@ def get_pune_watch(request: Request) -> dict[str, Any]:
                             for ev in ev_hits
                         )
                         continue
-                    tags_blob = " ".join(_parse_pune_matches(getattr(g, "pune_region_match", None))).lower()
-                    subj_blob = f"{g.subject_en or ''} {g.subject_mr or ''}".lower()
-                    if any(tok in tags_blob or tok in subj_blob for tok in aliases):
+                    tags = parse_json_list_field(getattr(g, "pune_region_match", None))
+                    if canon_tag and canon_tag in tags:
                         matched_count += 1
-                        matched_cr += _effective_release_cr(g)
+                        matched_cr += fin_by_gr[g.id][0]
+                    elif not code.startswith("MIDC_"):
+                        subj_blob = f"{g.subject_en or ''} {g.subject_mr or ''}".lower()
+                        if any(tok in subj_blob for tok in aliases):
+                            matched_count += 1
+                            matched_cr += fin_by_gr[g.id][0]
 
-                if all_grs and matched_cr == 0.0 and float(ag.total_fund_flow_cr or 0.0) > 0.0:
+                if all_grs and matched_cr == 0.0 and float(ag.total_fund_flow_cr or 0.0) > 0.0 and not code.startswith("MIDC_"):
                     matched_cr = float(ag.total_fund_flow_cr or 0.0)
 
                 matched_cr = round(matched_cr, 2)
@@ -743,19 +783,16 @@ def get_pune_watch(request: Request) -> dict[str, Any]:
                         "priority": priority,
                         "lead_amount_cr": matched_cr,
                         "total_fund_flow_cr": matched_cr,
-                        "leadAmount": f"₹{matched_cr:.1f} Cr",
                         "matched_grs_count": matched_count,
                         "current_banking_partner": ag.current_banking_partner or "",
                         "focus": product_focus,
                         "product_target": product_focus,
-                        "productTarget": product_focus,
                         "contact_target": contact_role,
-                        "contactTarget": contact_role,
                     }
                 )
 
             target_agencies.sort(key=lambda item: (-item["lead_amount_cr"], item["id"] or 0))
-            total_pune_cr = round(sum(_effective_release_cr(g) for g in pune_gr_models), 2)
+            total_pune_cr = round(sum(fin_by_gr[g.id][3] for g in pune_gr_models), 2)
 
             return {
                 "mode": mode,
@@ -814,10 +851,23 @@ def get_officers(request: Request) -> list[dict[str, Any]]:
     def _load() -> list[dict[str, Any]]:
         with open_session(mode) as session:
             officer_map = {o.id: o for o in session.query(Officer).all()}
-            movements = (
+            raw_movements = (
                 session.query(OfficerMovement)
                 .order_by(OfficerMovement.transfer_date.desc(), OfficerMovement.officer_priority_score.desc(), OfficerMovement.id.desc())
                 .all()
+            )
+            movements = (
+                [
+                    m
+                    for m in raw_movements
+                    if is_actionable_senior_officer(
+                        (officer_map[m.officer_id].cadre if m.officer_id in officer_map else "IAS"),
+                        m.new_designation,
+                        transfer_date=m.transfer_date,
+                    )
+                ]
+                if mode == "production"
+                else raw_movements
             )
             return [
                 {
@@ -873,6 +923,11 @@ async def ai_analyze_custom(request: Request) -> dict[str, Any]:
             if len(raw) > MAX_PDF_BYTES:
                 raise HTTPException(status_code=413, detail="PDF file exceeds 20 MB maximum upload limit.")
             if raw:
+                if not raw.startswith(b"%PDF"):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Uploaded file is not a valid PDF document (%PDF header missing).",
+                    )
                 pdf_bytes = raw
                 if not gr_number and getattr(upload, "filename", None):
                     gr_number = Path(str(upload.filename)).stem[:80]
@@ -913,6 +968,8 @@ async def ai_analyze_custom(request: Request) -> dict[str, Any]:
             result = extractor.extract(gr_record)
     except HTTPException:
         raise
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         msg = str(exc)
         if "20" in msg and "mb" in msg.lower():
@@ -976,37 +1033,19 @@ def get_email_preview(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/intelligence/email-dispatch")
-async def dispatch_email(
-    request: Request,
-    _pin: None = Depends(require_email_pin),
-) -> dict[str, Any]:
+async def dispatch_email(request: Request) -> dict[str, Any]:
     mode = resolve_mode(request)
     if mode == "demo":
         raise HTTPException(
             status_code=400,
             detail="Cannot dispatch Demo Sandbox showcase records to live Kotak email recipients. Switch off Preview Demo Dataset first.",
         )
-
-    recipients: Optional[list[str]] = None
-    try:
-        raw_body = await request.body()
-        if raw_body:
-            parsed = json.loads(raw_body)
-            if isinstance(parsed, dict):
-                if isinstance(parsed.get("recipients"), list):
-                    recipients = [str(r).strip() for r in parsed["recipients"] if str(r).strip()]
-                elif isinstance(parsed.get("recipient"), str) and parsed["recipient"].strip():
-                    recipients = [r.strip() for r in parsed["recipient"].split(",") if r.strip()]
-    except Exception:
-        recipients = None
+    require_email_pin(request)
 
     gen = _build_email_generator("production")
     try:
         preview = gen.generate_daily_briefing(include_already_emailed=True)
-        kwargs: dict[str, Any] = {"only_unemailed": False}
-        if recipients:
-            kwargs["recipients"] = recipients
-        dispatch_res = gen.send_email(**kwargs)
+        dispatch_res = gen.send_email(only_unemailed=False)
     finally:
         _close_component_session(gen)
 
@@ -1128,10 +1167,7 @@ def _execute_sync(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/send-email")
-async def send_email_alias(
-    request: Request,
-    _pin: None = Depends(require_email_pin),
-) -> dict[str, Any]:
+async def send_email_alias(request: Request) -> dict[str, Any]:
     return await dispatch_email(request)
 
 
