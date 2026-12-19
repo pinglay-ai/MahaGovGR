@@ -236,8 +236,7 @@ def resolve_mode(request: Request) -> str:
 
 @contextmanager
 def open_session(mode: str) -> Iterator[Any]:
-    engine = init_db(mode=mode)
-    session = get_session(engine, mode=mode)
+    session = get_session(mode=mode)
     try:
         yield session
     finally:

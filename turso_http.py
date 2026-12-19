@@ -495,7 +495,8 @@ class TursoCursor:
         return self
 
     def fetchone(self) -> Optional[Tuple[Any, ...]]:
-        self._check_open()
+        if self._closed:
+            raise ProgrammingError("Cursor is closed")
         if self._pos >= len(self._rows):
             return None
         row = self._rows[self._pos]
@@ -503,14 +504,16 @@ class TursoCursor:
         return row
 
     def fetchmany(self, size: Optional[int] = None) -> List[Tuple[Any, ...]]:
-        self._check_open()
+        if self._closed:
+            raise ProgrammingError("Cursor is closed")
         count = self.arraysize if size is None else size
         chunk = self._rows[self._pos : self._pos + count]
         self._pos += len(chunk)
         return chunk
 
     def fetchall(self) -> List[Tuple[Any, ...]]:
-        self._check_open()
+        if self._closed:
+            raise ProgrammingError("Cursor is closed")
         remaining = self._rows[self._pos :]
         self._pos = len(self._rows)
         return remaining

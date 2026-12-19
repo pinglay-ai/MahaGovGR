@@ -404,6 +404,9 @@ _TREASURY_BOOK_ENTRY_KW = (
     "कर्ज परतफेड",
     "व्याज प्रदान",
     "repayment of principal",
+    "book adjustment",
+    "पुस्तकी समायोजन",
+    "परस्पर समायोजन",
 )
 _CSS_SPARSH_KW = (
     "centrally sponsored",
@@ -871,7 +874,7 @@ STRICT BANKING EXTRACTION RULES:
         release_cr = round(float(data.get("current_sanctioned_release_crores") or 0.0), 4)
         outlay_cr = round(float(data.get("total_scheme_outlay_crores") or 0.0), 4)
 
-        if is_book_entry and not has_explicit_disbursement:
+        if is_book_entry:
             doc_type = "Policy Circular"
             data["document_type"] = doc_type
             outlay_cr = max(outlay_cr, release_cr)

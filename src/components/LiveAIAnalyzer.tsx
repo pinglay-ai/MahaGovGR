@@ -30,14 +30,14 @@ const MAX_PDF_BYTES = Math.floor(MAX_PDF_MB * 1024 * 1024);
 
 const SAMPLE_GOV_URLS = [
   {
-    label: "Sample 1: PMC ₹20 Cr Urban Infrastructure PDF (.gov.in)",
-    url: "https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/202611181744474225.pdf",
+    label: "Sample 1: UIDF ₹35.88 Cr Cash Tranche Release (.gov.in)",
+    url: "https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/202612181532349325.pdf",
     grNumber: "",
     department: "Urban Development Department",
   },
   {
-    label: "Sample 2: PCMC ₹20 Cr Civic Grant PDF (.gov.in)",
-    url: "https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/202611181740470825.pdf",
+    label: "Sample 2: PMC ₹20 Cr Clause-14 Deferred Approval (.gov.in)",
+    url: "https://gr.maharashtra.gov.in/Site/Upload/Government%20Resolutions/English/202611181744474225.pdf",
     grNumber: "",
     department: "Urban Development Department",
   },
