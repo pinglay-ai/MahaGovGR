@@ -1,0 +1,35 @@
+# Node / Vite frontend build artifacts
+node_modules/
+dist/
+build/
+coverage/
+.vercel/
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Environment secrets (keep .env.example tracked)
+.env*
+!.env.example
+
+# OS & runtime logs
+.DS_Store
+*.log
+
+# SQLite transient WAL/SHM & isolated demo sandbox
+*.db-wal
+*.db-shm
+*.db-journal
+data/demo_sandbox.db
+data/demo_sandbox.db*
+
+# Local email preview & submission scratch outputs
+briefing_preview.html
+SUBMISSION_READINESS.md
+demo/
+.vercel

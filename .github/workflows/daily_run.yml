@@ -1,0 +1,82 @@
+name: Daily Maharashtra Government Intelligence Run
+
+on:
+  schedule:
+    # Runs at 02:30 UTC (08:00 AM IST) every morning
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mahagovgr-daily-worker
+  cancel-in-progress: false
+
+jobs:
+  intelligence_pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      APP_MODE: production
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-3.8-flash' }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+      TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      ALERT_RECIPIENT_EMAILS: ${{ secrets.ALERT_RECIPIENT_EMAILS || 'gbd-alerts@example.com' }}
+      RECIPIENT_EMAILS: ${{ secrets.RECIPIENT_EMAILS }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'requirements-worker.txt'
+
+      - name: Install Worker Dependencies & Headless Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-worker.txt
+          playwright install --with-deps chromium
+
+      - name: Run Live Ingestion, Multimodal Gemini PDF Extraction & Turso Sync
+        run: |
+          python processor.py
+
+      - name: Generate & Dispatch 08:00 AM Kotak GBD Morning Briefing
+        run: |
+          python email_generator.py
+
+      - name: Commit Run Ledger & Fallback SQLite State
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "Kotak GBD Intel Bot"
+          if [ -f data/run_ledger.json ]; then
+            git add data/run_ledger.json
+          fi
+          if [ -z "${TURSO_DATABASE_URL}" ] && [ -f data/maharashtra_gbd.db ]; then
+            git add -f data/maharashtra_gbd.db
+          fi
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(intel): update daily run ledger [skip ci]"
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+            git push origin HEAD:"${GITHUB_REF_NAME}" || true
+          fi
+
+      - name: Dead-Man Alert on Pipeline Failure
+        if: failure()
+        run: |
+          python email_generator.py --dead-man-alert "GitHub Actions workflow failed on run ${{ github.run_id }}"
