@@ -43,10 +43,10 @@ from database import (  # noqa: E402
     Scheme,
     SchemeAllocation,
     compute_gr_financials,
+    filter_actionable_movements,
     get_session,
     get_storage_backend_name,
     init_db,
-    is_actionable_senior_officer,
     parse_json_list_field,
 )
 from email_generator import IntelligenceEmailGenerator  # noqa: E402
@@ -519,18 +519,7 @@ def get_summary(request: Request) -> dict[str, Any]:
             alerts = session.query(Alert).all()
             officer_map = {o.id: o for o in session.query(Officer).all()}
             all_movements = session.query(OfficerMovement).all()
-            if mode == "production":
-                officers_count = sum(
-                    1
-                    for m in all_movements
-                    if is_actionable_senior_officer(
-                        (officer_map.get(m.officer_id).cadre if m.officer_id in officer_map else "IAS"),
-                        m.new_designation,
-                        transfer_date=m.transfer_date,
-                    )
-                )
-            else:
-                officers_count = len(all_movements)
+            officers_count = len(filter_actionable_movements(all_movements, officer_map, mode=mode))
             schemes_count = session.query(Scheme).count()
             last_run = session.query(DailyRun).order_by(DailyRun.id.desc()).first()
 
@@ -855,19 +844,7 @@ def get_officers(request: Request) -> list[dict[str, Any]]:
                 .order_by(OfficerMovement.transfer_date.desc(), OfficerMovement.officer_priority_score.desc(), OfficerMovement.id.desc())
                 .all()
             )
-            movements = (
-                [
-                    m
-                    for m in raw_movements
-                    if is_actionable_senior_officer(
-                        (officer_map[m.officer_id].cadre if m.officer_id in officer_map else "IAS"),
-                        m.new_designation,
-                        transfer_date=m.transfer_date,
-                    )
-                ]
-                if mode == "production"
-                else raw_movements
-            )
+            movements = filter_actionable_movements(raw_movements, officer_map, mode=mode)
             return [
                 {
                     "id": m.id,

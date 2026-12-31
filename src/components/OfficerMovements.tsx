@@ -10,10 +10,15 @@ interface OfficerMovementsProps {
 export const OfficerMovements: React.FC<OfficerMovementsProps> = ({ officers }) => {
   const [activeScript, setActiveScript] = useState<number | null>(null);
 
-  const isSearchGrounded = (sourceType?: string) => {
-    if (!sourceType) return false;
-    const s = sourceType.toLowerCase();
-    return s.includes("search") || s.includes("google") || s.includes("ground");
+  const getSourceMeta = (sourceType?: string) => {
+    const s = (sourceType || "").toLowerCase();
+    if (s === "mahaias_gad" || s.includes("mahaias")) {
+      return { label: "MahaIAS Official", cls: "bg-indigo-50 text-indigo-800 border-indigo-200", isGlobe: false };
+    }
+    if (s.includes("search") || s.includes("google") || s.includes("ground")) {
+      return { label: "Google Search Grounded", cls: "bg-sky-50 text-sky-800 border-sky-200", isGlobe: true };
+    }
+    return { label: "GAD GR", cls: "bg-slate-100 text-slate-800 border-slate-200", isGlobe: false };
   };
 
   const getAvatarInitial = (name: string) => {
@@ -31,7 +36,7 @@ export const OfficerMovements: React.FC<OfficerMovementsProps> = ({ officers }) 
             <span>Senior IAS &amp; Class 1 Officer Transfer Radar</span>
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Combining GAD official GRs with Google Search-grounded Maharashtra IAS / Municipal Commissioner / Collector transfer tracking for rapid signatory transitions.
+            Directly synced from official GAD MahaIAS transfer orders (mahaias.maharashtra.gov.in) and GAD GRs, with optional grounded search backup for rapid signatory transitions.
           </p>
         </div>
         <span className="text-xs font-bold bg-blue-50 text-blue-800 px-3 py-1 rounded-full border border-blue-200">
@@ -46,13 +51,13 @@ export const OfficerMovements: React.FC<OfficerMovementsProps> = ({ officers }) 
             0 IAS / Senior Officer Transfers Recorded in Current View
           </p>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Live Production records only verified GAD transfer orders and URL-backed Google Search grounded notifications—never mock officers. Toggle Preview Demo Dataset to inspect showcase postings.
+            Live Production records only verified official MahaIAS notices, GAD transfer GRs, and URL-backed grounded notifications—never mock officers. Toggle Preview Demo Dataset to inspect showcase postings.
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4">
           {officers.map((officer) => {
-            const grounded = isSearchGrounded(officer.source_type);
+            const sourceMeta = getSourceMeta(officer.source_type);
 
             return (
               <div
@@ -71,18 +76,14 @@ export const OfficerMovements: React.FC<OfficerMovementsProps> = ({ officers }) 
                           {officer.cadre} {officer.batch_year || ""}
                         </span>
                         <span
-                          className={`text-[10px] font-extrabold px-2 py-0.5 rounded border inline-flex items-center space-x-1 ${
-                            grounded
-                              ? "bg-sky-50 text-sky-800 border-sky-200"
-                              : "bg-indigo-50 text-indigo-800 border-indigo-200"
-                          }`}
+                          className={`text-[10px] font-extrabold px-2 py-0.5 rounded border inline-flex items-center space-x-1 ${sourceMeta.cls}`}
                         >
-                          {grounded ? (
+                          {sourceMeta.isGlobe ? (
                             <Globe className="w-3 h-3 mr-0.5" />
                           ) : (
                             <FileCheck2 className="w-3 h-3 mr-0.5" />
                           )}
-                          <span>{grounded ? "Google Search Grounded" : "GAD GR"}</span>
+                          <span>{sourceMeta.label}</span>
                         </span>
                         {officer.is_pune_connection && (
                           <span className="text-[10px] font-extrabold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded flex items-center">

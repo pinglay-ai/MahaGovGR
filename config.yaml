@@ -5,6 +5,8 @@
 ingestion:
   gov_portal:
     url: "https://gr.maharashtra.gov.in/1145/Government-Resolutions"
+  mahaias_portal:
+    url: "https://mahaias.maharashtra.gov.in/mahaias/public/notification"
   primary_source:
     repo_owner: "orgpedia"
     repo_name: "mahGRs"

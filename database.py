@@ -14,6 +14,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -48,6 +49,16 @@ Base = declarative_base()
 def _utcnow() -> datetime.datetime:
     """Naive UTC timestamp compatible with SQLite/Turso DateTime columns."""
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def ist_today() -> datetime.date:
+    """Returns current calendar date in IST (Asia/Kolkata) regardless of host UTC clock."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    except Exception:
+        return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).date()
 
 
 # ------------------------------------------------------------------------------
@@ -290,6 +301,7 @@ class OfficerMovement(Base):
     action_recommended = Column(Text, nullable=True)
     source_url = Column(String(500), nullable=True)
     source_type = Column(String(50), default="GAD_GR")
+    emailed_at = Column(DateTime, nullable=True)
 
     created_at = Column(DateTime, default=_utcnow)
 
@@ -433,6 +445,45 @@ _SENIOR_OFFICER_SIGNALS = (
 _JUNIOR_CADRE_EXCLUSIONS = ("group-b", "group b", "class-2", "class ii", "गट-ब", "गट ब")
 
 
+_PUNE_POSTING_TOKENS = (
+    "pune",
+    "pmc",
+    "pcmc",
+    "pmrda",
+    "sarthi",
+    "baramati",
+    "pimpri",
+    "chinchwad",
+    "hinjawadi",
+    "chakan",
+    "ranjangaon",
+    "talegaon",
+    "पुणे",
+    "सारथी",
+    "पिंपरी",
+)
+
+
+def normalize_officer_name(name: str) -> str:
+    """Canonicalizes honorifics, spacing, and trailing `, IAS` to prevent duplicate officer rows."""
+    cleaned = re.sub(r"\s+", " ", (name or "").strip())
+    cleaned = re.sub(r"^(Shri|Smt|Dr|Mr|Ms|Mrs|Kum)\.\s*", r"\1 ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r",\s*IAS\s*$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+def is_pune_posting(text: str) -> bool:
+    """Single shared Pune-region posting check for old/new designations and locations."""
+    low = (text or "").lower()
+    for tok in _PUNE_POSTING_TOKENS:
+        if tok in ("pmc", "pcmc", "pmrda"):
+            if re.search(rf"\b{tok}\b", low):
+                return True
+        elif tok in low:
+            return True
+    return False
+
+
 def is_actionable_senior_officer(
     cadre: Optional[str],
     designation: Optional[str],
@@ -446,10 +497,29 @@ def is_actionable_senior_officer(
     if not any(sig in blob for sig in _SENIOR_OFFICER_SIGNALS):
         return False
     if transfer_date is not None and max_age_days > 0:
-        cutoff = datetime.date.today() - datetime.timedelta(days=max_age_days)
+        cutoff = ist_today() - datetime.timedelta(days=max_age_days)
         if transfer_date < cutoff:
             return False
     return True
+
+
+def filter_actionable_movements(
+    movements: List["OfficerMovement"],
+    officer_map: Dict[int, "Officer"],
+    mode: str = "production",
+) -> List["OfficerMovement"]:
+    """Shared officer-movement filter used by dashboard summary, Officers API, and email."""
+    if mode != "production":
+        return list(movements)
+    return [
+        m
+        for m in movements
+        if is_actionable_senior_officer(
+            (officer_map.get(m.officer_id).cadre if m.officer_id in officer_map else "IAS"),
+            m.new_designation,
+            transfer_date=m.transfer_date,
+        )
+    ]
 
 
 # ------------------------------------------------------------------------------
@@ -601,6 +671,7 @@ _MIGRATION_COLUMNS: Dict[str, List[Tuple[str, str]]] = {
     "officer_movements": [
         ("source_url", "VARCHAR(500)"),
         ("source_type", "VARCHAR(50) DEFAULT 'GAD_GR'"),
+        ("emailed_at", "DATETIME"),
     ],
     "alerts": [
         ("emailed_at", "DATETIME"),

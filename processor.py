@@ -16,6 +16,7 @@ Production Processing & Scoring Engine for Maharashtra Government Intelligence.
 """
 
 import argparse
+import base64
 import datetime
 import hashlib
 import json
@@ -44,6 +45,9 @@ from database import (
     get_session,
     init_db,
     is_actionable_senior_officer,
+    is_pune_posting,
+    ist_today,
+    normalize_officer_name,
     parse_json_list_field,
     record_ledger_run,
 )
@@ -109,8 +113,8 @@ def _canonicalize_scheme_name(raw_name: str) -> str:
 
 class GRProcessor:
     """
-    Coordinates 3-tier live GR ingestion, Gemini 2.5 multimodal extraction,
-    scoring, alert evaluation, IAS transfer tracking, and Turso/SQLite persistence.
+    Coordinates 3-tier live GR ingestion, Gemini multimodal extraction,
+    scoring, alert evaluation, MahaIAS/GAD transfer tracking, and Turso/SQLite persistence.
     """
 
     def __init__(self, config_path: str = "config.yaml", mode: str = "production"):
@@ -145,7 +149,7 @@ class GRProcessor:
         elif max_gr_date is not None:
             anchor = max_gr_date
         else:
-            return (datetime.date.today() - datetime.timedelta(days=2)).isoformat()
+            return (ist_today() - datetime.timedelta(days=2)).isoformat()
         return (anchor - datetime.timedelta(days=1)).isoformat()
 
     def run_daily_pipeline(
@@ -170,7 +174,7 @@ class GRProcessor:
                 f"Refusing to run live ingestion pipeline in '{self.mode}' mode (strict production quarantine)."
             )
 
-        run_date = datetime.date.today()
+        run_date = ist_today()
         start_time = _utcnow()
         batch_limit = (
             int(max_items)
@@ -341,9 +345,19 @@ class GRProcessor:
                         exc_info=True,
                     )
 
-            grounded_count = (
-                0 if (effective_until and effective_until < run_date.isoformat()) else self._ingest_grounded_ias_transfers()
-            )
+            mahaias_cutoff = (run_date - datetime.timedelta(days=60)).isoformat()
+            if effective_until and effective_until < mahaias_cutoff:
+                mahaias_count, mahaias_err = 0, None
+            else:
+                mahaias_count, mahaias_err = self._ingest_mahaias_transfers(
+                    since_date=effective_since,
+                    until_date=effective_until,
+                )
+
+            if effective_until and effective_until < run_date.isoformat():
+                grounded_count, grounded_err = 0, None
+            else:
+                grounded_count, grounded_err = self._ingest_grounded_ias_transfers()
             self._recalculate_department_and_agency_scores()
 
             effective_tier = (
@@ -366,7 +380,9 @@ class GRProcessor:
             daily_run.log_messages = (
                 f"Completed via {effective_tier} (since={effective_since}, until={effective_until or 'today'}): "
                 f"processed={processed_count}, skipped_existing={skipped_existing}, "
-                f"red_alerts={red_count}, archived_historical={len(archived_email_codes)}, grounded_officers={grounded_count}."
+                f"red_alerts={red_count}, archived_historical={len(archived_email_codes)}, "
+                f"mahaias_officers={mahaias_count}, mahaias_error={mahaias_err or 'none'}, "
+                f"grounded_officers={grounded_count}, grounded_error={grounded_err or 'none'}."
             )
             self.session.commit()
         except Exception as crash_exc:
@@ -407,6 +423,10 @@ class GRProcessor:
             "orange_alerts": orange_count,
             "total_fund_cr": round(total_funds, 2),
             "pune_fund_cr": round(pune_funds, 2),
+            "mahaias_officers": mahaias_count,
+            "mahaias_error": mahaias_err,
+            "grounded_officers": grounded_count,
+            "grounded_error": grounded_err,
             "commit_hash": new_commit,
         }
 
@@ -768,6 +788,8 @@ class GRProcessor:
 
         return []
 
+    _SOURCE_PRIORITY = {"MahaIAS_GAD": 3, "GAD_GR": 2, "Google_Search_Grounded": 1}
+
     def _save_officer_transfers_from_extraction(
         self,
         transfers: List[Dict[str, Any]],
@@ -776,33 +798,41 @@ class GRProcessor:
         fallback_date: datetime.date,
     ) -> int:
         saved = 0
+        existing_officers = {
+            normalize_officer_name(o.name).lower(): o for o in self.session.query(Officer).all()
+        }
         for item in transfers:
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("officer_name") or item.get("name") or "").strip()
+            raw_name = str(item.get("officer_name") or item.get("name") or "").strip()
+            name = normalize_officer_name(raw_name)
             new_desig = str(item.get("new_designation") or "").strip()
             if not name or not new_desig:
                 continue
 
+            old_desig = str(item.get("old_designation") or "").strip()
+            old_loc = str(item.get("old_location") or "").strip()
+            new_loc = str(item.get("new_location") or "").strip()
             eff_url = str(item.get("source_url") or source_url or "").strip()
+            eff_source_type = str(item.get("source_type") or source_type)
             t_date = self._parse_date(item.get("transfer_date")) if item.get("transfer_date") else fallback_date
             cadre_val = str(item.get("cadre") or "IAS").strip()
             if not is_actionable_senior_officer(cadre_val, new_desig, transfer_date=t_date):
                 continue
             is_pune = bool(
                 item.get("is_pune_relevant")
-                or any(k in f"{new_desig} {item.get('new_location', '')}".lower() for k in ("pune", "pmc", "pcmc", "pmrda", "sarthi"))
+                or is_pune_posting(f"{old_desig} {old_loc} {new_desig} {new_loc}")
             )
             prio = 92 if is_pune else 80
 
-            officer = self.session.query(Officer).filter(Officer.name == name).first()
+            officer = existing_officers.get(name.lower())
             if not officer:
                 officer = Officer(
                     name=name,
-                    cadre=str(item.get("cadre") or "IAS"),
+                    cadre=cadre_val,
                     batch_year=item.get("batch_year") if isinstance(item.get("batch_year"), int) else None,
                     current_designation=new_desig,
-                    current_posting_location=str(item.get("new_location") or ("Pune" if is_pune else "Maharashtra")),
+                    current_posting_location=new_loc or ("Pune" if is_pune else "Maharashtra"),
                     pune_connection_flag=is_pune,
                     influence_score=90 if is_pune else 80,
                     priority_score=prio,
@@ -810,11 +840,14 @@ class GRProcessor:
                 )
                 self.session.add(officer)
                 self.session.flush()
+                existing_officers[name.lower()] = officer
             else:
                 officer.current_designation = new_desig
-                officer.current_posting_location = str(item.get("new_location") or officer.current_posting_location or "Maharashtra")
+                officer.current_posting_location = new_loc or officer.current_posting_location or "Maharashtra"
                 officer.pune_connection_flag = bool(officer.pune_connection_flag or is_pune)
                 officer.priority_score = max(int(officer.priority_score or 50), prio)
+                if officer.batch_year is None and isinstance(item.get("batch_year"), int):
+                    officer.batch_year = item["batch_year"]
 
             exists = (
                 self.session.query(OfficerMovement)
@@ -830,12 +863,12 @@ class GRProcessor:
                     OfficerMovement(
                         officer_id=officer.id,
                         transfer_date=t_date,
-                        old_designation=str(item.get("old_designation") or ""),
+                        old_designation=old_desig,
                         new_designation=new_desig,
                         old_department=str(item.get("old_department") or ""),
                         new_department=str(item.get("new_department") or new_desig),
-                        old_location=str(item.get("old_location") or ""),
-                        new_location=str(item.get("new_location") or ("Pune" if is_pune else "Maharashtra")),
+                        old_location=old_loc,
+                        new_location=new_loc or ("Pune" if is_pune else "Maharashtra"),
                         is_pune_relevant=is_pune,
                         officer_priority_score=prio,
                         action_recommended=str(
@@ -843,26 +876,83 @@ class GRProcessor:
                             or f"Engage {name} on Signatory Transition and institutional banking mandates."
                         ),
                         source_url=eff_url,
-                        source_type=str(item.get("source_type") or source_type),
+                        source_type=eff_source_type,
                     )
                 )
                 saved += 1
+            elif self._SOURCE_PRIORITY.get(eff_source_type, 0) > self._SOURCE_PRIORITY.get(exists.source_type or "", 0):
+                exists.source_type = eff_source_type
+                if eff_url:
+                    exists.source_url = eff_url
+                if old_desig and not exists.old_designation:
+                    exists.old_designation = old_desig
+                if old_loc and not exists.old_location:
+                    exists.old_location = old_loc
+                exists.is_pune_relevant = bool(exists.is_pune_relevant or is_pune)
+                exists.officer_priority_score = max(int(exists.officer_priority_score or 50), prio)
+                if item.get("action_recommended"):
+                    exists.action_recommended = str(item["action_recommended"])
+                self.session.flush()
 
         if saved:
             self.session.commit()
         return saved
 
-    def _ingest_grounded_ias_transfers(self) -> int:
-        grounded = self.extractor.fetch_grounded_ias_transfers()
+    def _ingest_mahaias_transfers(
+        self,
+        since_date: Optional[str] = None,
+        until_date: Optional[str] = None,
+    ) -> Tuple[int, Optional[str]]:
+        notices, err = self.ingestion_source.fetch_mahaias_transfer_notices(
+            months_back=1,
+            since_date=since_date,
+            until_date=until_date,
+        )
+        total_saved = 0
+        for notice in notices:
+            n_date = self._parse_date(notice.get("date"))
+            parsed = self.extractor._parse_mahaias_notice_text(
+                notice.get("details") or "",
+                fallback_date=n_date.isoformat(),
+            )
+            if not parsed and notice.get("transferpdf"):
+                try:
+                    pdf_bytes = base64.b64decode(notice["transferpdf"])
+                    if pdf_bytes.startswith(b"%PDF"):
+                        ext = self.extractor.extract(
+                            {
+                                "gr_number": notice.get("title") or f"MahaIAS-{n_date.isoformat()}",
+                                "gr_date": n_date.isoformat(),
+                                "department_name": "General Administration Department",
+                                "subject_en": notice.get("title") or "IAS Transfer Order",
+                            },
+                            pdf_bytes=pdf_bytes,
+                        )
+                        parsed = ext.get("officer_transfers") or []
+                except Exception as exc:
+                    logger.warning("MahaIAS PDF fallback failed for %s: %s", n_date, exc)
+
+            if parsed:
+                total_saved += self._save_officer_transfers_from_extraction(
+                    transfers=parsed,
+                    source_url=notice.get("source_url") or "",
+                    source_type="MahaIAS_GAD",
+                    fallback_date=n_date,
+                )
+        return total_saved, err
+
+    def _ingest_grounded_ias_transfers(self) -> Tuple[int, Optional[str]]:
+        grounded, status_err = self.extractor.fetch_grounded_ias_transfers()
         verified = [g for g in grounded if str(g.get("source_url") or "").startswith(("http://", "https://"))]
         if not verified:
-            return 0
-        return self._save_officer_transfers_from_extraction(
+            return 0, status_err
+        saved = self._save_officer_transfers_from_extraction(
             transfers=verified,
             source_url="",
             source_type="Google_Search_Grounded",
-            fallback_date=datetime.date.today(),
+            fallback_date=ist_today(),
         )
+        return saved, status_err
 
     def _recalculate_department_and_agency_scores(self) -> None:
         # Prune orphaned schemes whose GR allocations were zeroed out or deleted

@@ -44,10 +44,11 @@ from database import (
     Officer,
     OfficerMovement,
     compute_gr_financials,
+    filter_actionable_movements,
     get_session,
     init_db,
-    is_actionable_senior_officer,
     is_gr_emailed_in_ledger,
+    ist_today,
     record_ledger_run,
 )
 
@@ -139,7 +140,7 @@ class IntelligenceEmailGenerator:
         un-emailed alerts and GRs not present in `run_ledger.json`.
         """
         session = self._ensure_session()
-        date = target_date or datetime.date.today()
+        date = target_date or ist_today()
         raw_recipients = self._normalize_recipients(None)
         if mask_recipient:
             count = len(raw_recipients)
@@ -206,24 +207,17 @@ class IntelligenceEmailGenerator:
             total_cr += rel_cr
             pune_cr += pune_rel_cr
 
+        movement_query = session.query(OfficerMovement)
+        if not include_already_emailed:
+            movement_query = movement_query.filter(OfficerMovement.emailed_at.is_(None))
         raw_movements = (
-            session.query(OfficerMovement)
-            .order_by(OfficerMovement.transfer_date.desc(), OfficerMovement.officer_priority_score.desc())
-            .limit(20)
+            movement_query
+            .order_by(OfficerMovement.transfer_date.desc(), OfficerMovement.officer_priority_score.desc(), OfficerMovement.id.desc())
             .all()
         )
-        if self.mode == "production":
-            movements = [
-                m
-                for m in raw_movements
-                if is_actionable_senior_officer(
-                    (officer_map.get(m.officer_id).cadre if m.officer_id in officer_map else "IAS"),
-                    m.new_designation,
-                    transfer_date=m.transfer_date,
-                )
-            ][:8]
-        else:
-            movements = raw_movements[:8]
+        movements = filter_actionable_movements(raw_movements, officer_map, mode=self.mode)
+        if include_already_emailed:
+            movements = movements[:40]
 
         distinct_dates = {
             g.gr_date.isoformat() if hasattr(g.gr_date, "isoformat") else str(g.gr_date)
@@ -236,6 +230,13 @@ class IntelligenceEmailGenerator:
             f"[Maharashtra Gov Intel] {date.strftime('%Y-%m-%d')} — "
             f"RED {len(red_alerts)} | ₹{total_cr:.1f} Cr | Pune ₹{pune_cr:.1f} Cr"
         )
+
+        latest_run = session.query(DailyRun).order_by(DailyRun.id.desc()).first()
+        mahaias_err_note = ""
+        if latest_run and latest_run.log_messages:
+            m_err = re.search(r"mahaias_error=([^,]+?)(?:,\s*grounded_officers=|\.$|$)", latest_run.log_messages)
+            if m_err and m_err.group(1).strip().lower() != "none":
+                mahaias_err_note = m_err.group(1).strip()
 
         html_content = self._build_html_email(
             date=date,
@@ -250,6 +251,7 @@ class IntelligenceEmailGenerator:
             total_cr=total_cr,
             pune_cr=pune_cr,
             is_rolling_digest=is_rolling_digest,
+            mahaias_error=mahaias_err_note,
         )
 
         text_content = self._build_plain_text_email(
@@ -286,6 +288,7 @@ class IntelligenceEmailGenerator:
             "included_alert_ids": [a.id for a in alerts if a.id is not None],
             "included_gr_ids": list({g.id for g in gr_docs if g.id is not None} | {a.gr_document_id for a in alerts if a.gr_document_id}),
             "included_gr_codes": included_gr_codes,
+            "included_officer_movement_ids": [m.id for m in movements if m.id is not None],
             "metrics": {
                 "date": date.strftime("%Y-%m-%d"),
                 "red_count": len(red_alerts),
@@ -311,6 +314,7 @@ class IntelligenceEmailGenerator:
         total_cr: float,
         pune_cr: float,
         is_rolling_digest: bool = False,
+        mahaias_error: str = "",
     ) -> str:
         esc = html_lib.escape
         active_model = GRExtractor.configured_model_name()
@@ -462,8 +466,13 @@ class IntelligenceEmailGenerator:
             src_raw = getattr(m, "source_url", None) or ""
             src_url = src_raw if src_raw.startswith(("https://", "http://")) else ""
             src_type = getattr(m, "source_type", None) or "GAD_GR"
+            src_label = (
+                "MahaIAS Official"
+                if src_type == "MahaIAS_GAD"
+                else ("Google Search Grounded" if "search" in src_type.lower() or "ground" in src_type.lower() else "GAD GR")
+            )
             link_html = (
-                f'<br/><a href="{esc(src_url)}" target="_blank" style="font-size: 11px; color: #2563EB; font-weight: 700; text-decoration: underline;">Verified Order ({esc(src_type)}) ↗</a>'
+                f'<br/><a href="{esc(src_url)}" target="_blank" style="font-size: 11px; color: #2563EB; font-weight: 700; text-decoration: underline;">Verified Order ({esc(src_label)}) ↗</a>'
                 if src_url
                 else ""
             )
@@ -482,6 +491,12 @@ class IntelligenceEmailGenerator:
             </tr>
             """
 
+        warning_html = (
+            f'<div style="margin-top: 8px; padding: 6px 10px; background: #FEF3C7; border: 1px solid #F59E0B; border-radius: 4px; color: #92400E; font-size: 11px;">'
+            f'<strong>⚠️ MahaIAS Radar Warning:</strong> {esc(mahaias_error)}</div>'
+            if mahaias_error
+            else ""
+        )
         return f"""<!DOCTYPE html>
 <html>
 <head>
@@ -589,12 +604,13 @@ class IntelligenceEmailGenerator:
                         {officer_rows if officer_rows else '<tr><td colspan="3" style="padding: 12px; text-align: center; color: #64748B;">No new IAS transfers recorded.</td></tr>'}
                     </tbody>
                 </table>
+                {warning_html}
             </div>
         </div>
 
         <div style="background: #F8FAFC; border-top: 1px solid #E2E8F0; padding: 14px 28px; font-size: 11px; color: #64748B; text-align: center;">
             <strong>Kotak Mahindra Bank &bull; Government Business Division Workflow Prototype</strong><br/>
-            Sources: gr.maharashtra.gov.in &amp; Orgpedia Live Archive &bull; Extracted via Google {esc(active_model)} Multimodal<br/>
+            Sources: gr.maharashtra.gov.in, mahaias.maharashtra.gov.in &amp; Orgpedia Live Archive &bull; Extracted via Google {esc(active_model)} Multimodal<br/>
             <span style="font-size: 10px; color: #94A3B8;">Independent open-source prototype built on public Government of Maharashtra resolutions; not affiliated with or endorsed by Kotak Mahindra Bank Ltd.</span>
         </div>
     </div>
@@ -874,13 +890,18 @@ class IntelligenceEmailGenerator:
         session = self._ensure_session()
         briefing = self.generate_daily_briefing(include_already_emailed=not only_unemailed)
 
-        if only_unemailed and not briefing["included_gr_codes"] and not briefing["included_alert_ids"]:
-            logger.info("No new unemailed GRs or alerts to dispatch; skipping duplicate morning email.")
+        if (
+            only_unemailed
+            and not briefing["included_gr_codes"]
+            and not briefing["included_alert_ids"]
+            and not briefing.get("included_officer_movement_ids")
+        ):
+            logger.info("No new unemailed GRs, alerts, or officer transfers to dispatch; skipping duplicate morning email.")
             return {
                 "sent": False,
                 "skipped": True,
                 "transport": "noop_already_emailed",
-                "message": "No new unemailed GRs or alerts to dispatch.",
+                "message": "No new unemailed GRs, alerts, or officer transfers to dispatch.",
                 "subject": briefing["subject"],
             }
 
@@ -896,6 +917,7 @@ class IntelligenceEmailGenerator:
             alert_ids = briefing.get("included_alert_ids") or []
             gr_ids = briefing.get("included_gr_ids") or []
             gr_codes = briefing.get("included_gr_codes") or []
+            movement_ids = briefing.get("included_officer_movement_ids") or []
 
             if alert_ids:
                 for al in session.query(Alert).filter(Alert.id.in_(alert_ids)).all():
@@ -903,6 +925,9 @@ class IntelligenceEmailGenerator:
             if gr_ids:
                 for gr in session.query(GRDocument).filter(GRDocument.id.in_(gr_ids)).all():
                     gr.emailed_at = now_utc
+            if movement_ids:
+                for mv in session.query(OfficerMovement).filter(OfficerMovement.id.in_(movement_ids)).all():
+                    mv.emailed_at = now_utc
 
             latest_run = session.query(DailyRun).order_by(DailyRun.id.desc()).first()
             if latest_run:

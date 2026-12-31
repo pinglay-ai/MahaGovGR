@@ -1163,6 +1163,7 @@ def test_11_date_range_backfill_and_incremental_watermark_dedup(monkeypatch: pyt
 
     proc = GRProcessor(config_path=str(ROOT_DIR / "config.yaml"), mode="production")
     monkeypatch.setattr(proc.ingestion_source, "fetch_latest_updates", _mock_windowed_fetch)
+    monkeypatch.setattr(proc.ingestion_source, "fetch_mahaias_transfer_notices", lambda **kw: ([], None))
 
     # 1. Run backfill from Nov 1 (`2026-11-01`): Oct 25 excluded, 2 Nov GRs ingested & archived for email
     backfill_res = proc.run_daily_pipeline(
@@ -1417,3 +1418,197 @@ def test_14_work_selection_guardrail_midc_disambiguation_and_scheme_cap():
     assert sch.current_fy_released_cr == pytest.approx(135.0, abs=1e-2)
     assert sch.total_allocation_cr >= sch.current_fy_released_cr
     proc.session.close()
+
+
+# ==============================================================================
+# TEST 15: MahaIAS Transfer Parser & Official JSON Pipeline Regression Suite
+# ==============================================================================
+_DEC_29_2026_TEXT = """Transfer order  dated 29.12.2026
+1. Shri Santosh Kumar (IAS:RR:1994) Additional Chief Secretary (and Officer on Special Duty (Appeals)) Revenue & Forest Department. MUMBAI has been posted as Additional Chief Secretary and Development Commissioner, Planning Department, MUMBAI.
+2. Smt. Anshu Sinha (IAS:RR:1999) has been posted as Principal Secretary (Expenditure), Finance Department, MUMBAI.
+3. Shri Vijay Balkrishna Waghmare (IAS:RR:2004) Secretary to GOM, Tribal Development Department, MUMBAI has been posted as Secretary (Reforms) Finance Department, MUMBAI.
+4. Shri Anilkumar Khanderao Pawar (IAS:SCS:2014) has been posted as Member Secretary, Rest of Maharashtra Statutory Board, Mumbai.
+5. Shri Vijaysingh Shankarrao Deshmukh (IAS:SCS:2016) has been posted as Managing Director, Haffkine Bio-Pharma Corporation, Mumbai.
+6. Shri Shubham Gupta (IAS:RR:2019) Change the order dated 03.12.2026 and has been posted as Additional Project Director, DAKSHA, Mumbai.
+7. Smt. Yashni Nagarajan (IAS:RR:2020) Chief Executive Officer Z.P., SATARA has been posted as Municipal Commissioner, Solapur Municipal Corporation, SOLAPUR.
+8. Shri. Amol Abhiman Yadav (Appointment by Promotion, DoPT Notification dated 17.12.2026) Chairman, District Caste Validity Committee, Pune has been posted as Chief Officer, Mumbai Building Repairs and Reconstruction Board, Mumbai.
+9. Shri. Ajay Subhash More (Appointment by Promotion, DoPT Notification dated 17.12.2026) Additional Divisional Commissioner, Nashik Division, Nashik has been posted as Managing Director, Maharashtra Petrochemicals Corporation Limited, Navi Mumbai.
+10. Smt. Pradnya Bade-Misal (Appointment by Promotion, DoPT Notification dated 17.12.2026) Chairman, District Caste Validity Committee, Nashik has been posted as Managing Director, Mah.State Tribal Development Corporation, Nashik.
+11. Smt. Farogh Gulam Rasool Mukadam (Appointment by Promotion, DoPT Notification dated 17.12.2026) Additional Divisional Commissioner (General), Konkan Division, Mumbai has been posted as Chief Executive Officer, MMRSRA, Thane.
+12. Shri. Prakash Nathu Ahirrao (Appointment by Promotion, DoPT Notification dated 17.12.2026) Chairman, District Caste Validity Committee, Dharashiv has been posted as Chief Executive Officer, Mahtma Phule Jivandai Arogya Yojna Society, Mumbai.
+13. Dr. Navnath Mukan Jare (Appointment by Promotion, DoPT Notification dated 17.12.2026) Joint Secretary to Deputy Chief Minister (Smt.Sunetra Pawar), Mantralaya, Mumbai has been posted as Joint Secretary to Deputy Chief Minister (Smt. Sunetra Pawar), Mantralaya, Mumbai.
+14. Shri. Jitendra Sitaram Wagh (Appointment by Promotion, DoPT Notification dated 17.12.2026) Additional Divisional Commissioner (Revenue), Nashik Division, Nashik has been posted as Municipal Commissioner, Bhiwandi-Nijampur Municipal Corporation, Bhiwandi.
+15. Shri. Jitendra Sahebrao Kakuste (Appointment by Promotion, DoPT Notification dated 17.12.2026) Chairman, District Caste Validity Committee, Akola has been posted as Managing Director, SICOM, Mumbai.
+16. Shri. Pravin Chudaman Mahajan (Appointment by Promotion, DoPT Notification dated 17.12.2026) Private Secretary to Minister of Revenue, Mantralaya, Mumbai has been posted as Joint Secretary, Revenue Department, Mantralaya, Mumbai.
+17. Smt. Vidyut Ashok Varkhedkar (Appointment by Promotion, DoPT Notification dated 17.12.2026) Joint Secretary to Chief Minister office, Mantralaya, Mumbai has been posted as Chief Executive Officer, Zilla Parishad, Satara.
+18. Shri. Ravindra Pralhadrao Dhurjad (Appointment by Promotion, DoPT Notification dated 17.12.2026) Director (Disaster Management), Disaster Management, Revenue & Forest Department, Mumbai has been posted as Director (Disaster Management), Disaster Management, Revenue & Forest Department, Mumbai.
+19. Smt. Poonam Vijay Mehta (Appointment by Promotion, DoPT Notification dated 17.12.2026) Additional Commissioner, PMRDA, Pune has been posted as State Project Director, Samgra Siksha Abhiyan, Mumbai.
+20. Dr. Swati Kiransinh Deshmukh-Patil (Appointment by Promotion, DoPT Notification dated 17.12.2026) Additional Divisional Commissioner (Revenue), Pune Division, Pune has been posted as Managing Director, SARATHI, Pune.
+21. Shri. Dipak Vasant Kshirsagar (Appointment by Promotion, DoPT Notification dated 17.12.2026) Chairman, District Caste Validity Committee, Chandrapur has been posted as Chief Executive Officer, Zilla Parishad, Parbhani.
+"""
+
+_DEC_03_2026_TEXT = (
+    "Transfer order  dated 03.12.2026\r\n"
+    "1.\t\tSmt. Ashima Mittal (IAS:RR:2018) Collector, Jalna has been posted as Collector, Mumbai City.\r\n\r\n"
+    "2.\t\tShri Anmol Sagar (IAS:RR:2019) Municipal Commissioner, Bhiwandi-Nijampur Municipal Corporation, Bhiwandi has been posted as Collector, Jalna.\r\n"
+)
+
+
+def test_parse_mahaias_29_dec_2026_all_21_officers():
+    items = GRExtractor._parse_mahaias_notice_text(_DEC_29_2026_TEXT)
+    assert len(items) == 21
+    by_name = {i["officer_name"]: i for i in items}
+
+    assert by_name["Shri Santosh Kumar"]["batch_year"] == 1994
+    assert by_name["Smt Anshu Sinha"]["old_designation"] == ""
+    assert by_name["Shri Anilkumar Khanderao Pawar"]["batch_year"] == 2014
+    assert by_name["Shri Shubham Gupta"]["batch_year"] == 2019
+    assert "DAKSHA" in by_name["Shri Shubham Gupta"]["new_designation"]
+    assert by_name["Smt Yashni Nagarajan"]["new_location"] == "Solapur"
+    # Hyphenated surnames preserved
+    assert "Smt Pradnya Bade-Misal" in by_name
+    assert "Dr Swati Kiransinh Deshmukh-Patil" in by_name
+    # DoPT promotions have no batch_year and keep Pune flag for outgoing & incoming Pune posts
+    assert by_name["Shri Amol Abhiman Yadav"]["batch_year"] is None
+    assert by_name["Shri Amol Abhiman Yadav"]["is_pune_relevant"] is True
+    assert by_name["Smt Poonam Vijay Mehta"]["is_pune_relevant"] is True
+    assert by_name["Dr Swati Kiransinh Deshmukh-Patil"]["is_pune_relevant"] is True
+    assert by_name["Shri Santosh Kumar"]["is_pune_relevant"] is False
+    # Same-post retentions flagged (#13 and #18)
+    assert "retained in same post" in by_name["Dr Navnath Mukan Jare"]["action_recommended"].lower()
+    assert "retained in same post" in by_name["Shri Ravindra Pralhadrao Dhurjad"]["action_recommended"].lower()
+    # Tab-delimited 03.12.2026 format
+    dec3 = GRExtractor._parse_mahaias_notice_text(_DEC_03_2026_TEXT)
+    assert len(dec3) == 2
+    assert dec3[0]["transfer_date"] == "2026-12-03"
+    assert dec3[0]["batch_year"] == 2018
+    # Bracketed Chief Secretary format (`1) Smt.Name [IAS:MH:1992] ... Posted / appointed as ...`)
+    cs_txt = "1) Smt.Manisha Patankar-Mhaiskar  [IAS:MH:1992], Additional Chief Secretary (Home), Home Department, Mantralaya, Mumbai has been Posted / appointed as Chief Secretary, Government of Maharashtra, Mantralaya, Mumbai in place of Shri Rajesh Aggarwal."
+    cs = GRExtractor._parse_mahaias_notice_text(cs_txt, fallback_date="2026-11-30")
+    assert len(cs) == 1
+    assert cs[0]["officer_name"] == "Smt Manisha Patankar-Mhaiskar"
+    assert cs[0]["batch_year"] == 1992
+    assert cs[0]["new_designation"] == "Chief Secretary, Government of Maharashtra, Mantralaya, Mumbai"
+
+
+def test_mahaias_ingestion_dedup_and_source_upgrade(monkeypatch: pytest.MonkeyPatch):
+    payload = [
+        {"date": "03/12/2026", "title": "IAS Transfer order information dated 03.12.2026", "details": _DEC_03_2026_TEXT, "transferpdf": "", "noticepdf": ""},
+        {"date": "29/12/2026", "title": "IAS Transfer order information dated 29.12.2026", "details": _DEC_29_2026_TEXT, "transferpdf": "", "noticepdf": ""},
+    ]
+    mock_resp = MagicMock(status_code=200)
+    mock_resp.json.return_value = payload
+    monkeypatch.setattr("ingestion.requests.get", lambda *a, **kw: mock_resp)
+
+    proc = GRProcessor(config_path=str(ROOT_DIR / "config.yaml"), mode="production")
+    # Seed a lower-priority grounded row with punctuation drift ("Shri. Santosh Kumar")
+    proc._save_officer_transfers_from_extraction(
+        transfers=[{
+            "officer_name": "Shri. Santosh Kumar, IAS",
+            "cadre": "IAS",
+            "new_designation": "Additional Chief Secretary and Development Commissioner, Planning Department, MUMBAI",
+            "transfer_date": "2026-12-29",
+            "source_url": "https://news.example/rumor",
+            "source_type": "Google_Search_Grounded",
+        }],
+        source_url="https://news.example/rumor",
+        source_type="Google_Search_Grounded",
+        fallback_date=database.ist_today(),
+    )
+
+    saved_1, err_1 = proc._ingest_mahaias_transfers(since_date="2026-12-01", until_date="2026-12-31")
+    saved_2, err_2 = proc._ingest_mahaias_transfers(since_date="2026-12-01", until_date="2026-12-31")
+    assert err_1 is None and err_2 is None
+    assert saved_1 == 22  # 23 total minus the 1 upgraded Shri Santosh Kumar row
+    assert saved_2 == 0
+    assert proc.session.query(OfficerMovement).count() == 23
+    assert proc.session.query(Officer).filter(Officer.name.like("%Santosh Kumar%")).count() == 1
+    sk = proc.session.query(Officer).filter(Officer.name == "Shri Santosh Kumar").one()
+    sk_mv = proc.session.query(OfficerMovement).filter(OfficerMovement.officer_id == sk.id).one()
+    assert sk_mv.source_type == "MahaIAS_GAD"
+    assert "mahaias.maharashtra.gov.in" in sk_mv.source_url
+    proc.session.close()
+
+
+def test_email_sends_on_transfer_only_day_without_truncating_21(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    proc = GRProcessor(config_path=str(ROOT_DIR / "config.yaml"), mode="production")
+    items = GRExtractor._parse_mahaias_notice_text(_DEC_29_2026_TEXT)
+    proc._save_officer_transfers_from_extraction(
+        transfers=items,
+        source_url="https://mahaias.maharashtra.gov.in/mahaias/public/notification",
+        source_type="MahaIAS_GAD",
+        fallback_date=database.ist_today(),
+    )
+    proc.session.close()
+
+    emailer = IntelligenceEmailGenerator(mode="production", ledger_path=str(tmp_path / "test_ledger.json"))
+    sent_calls: List[Dict[str, Any]] = []
+
+    def _fake_dispatch(subject: str, html: str, text: str, recipients=None):
+        sent_calls.append({"subject": subject, "html": html})
+        return {"sent": True, "transport": "resend", "message": "mocked"}
+
+    monkeypatch.setattr(emailer, "_dispatch_message", _fake_dispatch)
+    res1 = emailer.send_email(only_unemailed=True)
+    res2 = emailer.send_email(only_unemailed=True)
+    assert res1["sent"] is True
+    assert res2["sent"] is False and res2["skipped"] is True
+    assert len(sent_calls) == 1
+    # All 21 officers must appear in the HTML (no silent [:8] truncation)
+    for item in items:
+        assert item["officer_name"] in sent_calls[0]["html"]
+
+
+def test_is_ias_transfer_does_not_zero_land_transfer_gr():
+    ext = GRExtractor(api_key="", config_path=str(ROOT_DIR / "config.yaml"))
+    res = ext.extract({
+        "gr_code": "202612231716550327",
+        "gr_number": "RFD-LAND-168",
+        "gr_date": "2026-12-23",
+        "department_name": "Revenue & Forest Department",
+        "subject_en": "Transfer of 168.25 hectares of land to Municipal Commissioner with ₹12.50 Cr compensation released",
+        "raw_text_en": "Sanction for transfer of land measuring 168.25 hectares to Municipal Commissioner. Funds of ₹12.50 Cr are hereby released immediately.",
+    })
+    assert res["document_type"] != "IAS/Officer Transfer"
+    assert res["current_sanctioned_release_crores"] == pytest.approx(12.5, abs=1e-2)
+
+
+def test_grounded_citation_matching_no_surname_collision(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ENABLE_GROUNDED_IAS_SEARCH", "true")
+    ext = GRExtractor(api_key="", config_path=str(ROOT_DIR / "config.yaml"))
+
+    fake_cand = MagicMock()
+    chunk = MagicMock()
+    chunk.web.uri = "https://example.gov.in/santosh-kumar-order"
+    sup = MagicMock()
+    sup.segment.text = "Shri Santosh Kumar posted as ACS Planning"
+    sup.grounding_chunk_indices = [0]
+    fake_cand.grounding_metadata.grounding_chunks = [chunk]
+    fake_cand.grounding_metadata.grounding_supports = [sup]
+
+    fake_resp = MagicMock()
+    fake_resp.candidates = [fake_cand]
+    fake_resp.text = json.dumps([
+        {
+            "officer_name": "Shri Rajesh Kumar",
+            "cadre": "IAS",
+            "new_designation": "Secretary Finance",
+            "new_location": "Mumbai",
+            "source_url": "https://ungrounded.example/fake",
+        },
+        {
+            "officer_name": "Shri Santosh Kumar",
+            "cadre": "IAS",
+            "new_designation": "ACS Planning",
+            "new_location": "Mumbai",
+            "source_url": "",
+        },
+    ])
+    fake_client = MagicMock()
+    fake_client.models.generate_content.return_value = fake_resp
+    ext.client = fake_client
+
+    items, err = ext.fetch_grounded_ias_transfers()
+    assert err is None
+    assert [i["officer_name"] for i in items] == ["Shri Santosh Kumar"]
+    assert items[0]["source_url"] == "https://example.gov.in/santosh-kumar-order"

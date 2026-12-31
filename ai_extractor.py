@@ -30,6 +30,8 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+from database import is_pune_posting, ist_today, normalize_officer_name
+
 try:
     import certifi
 
@@ -987,9 +989,23 @@ STRICT BANKING EXTRACTION RULES:
                 "ऐवजी",
             )
         )
+        _non_personnel_transfer = any(
+            kw in lower_text
+            for kw in (
+                "transfer of land",
+                "land transfer",
+                "fund transfer",
+                "budget transfer",
+                "transfer of funds",
+                "जमीन हस्तांतरण",
+                "निधी वर्ग",
+                "हस्तांतरण",
+            )
+        )
         is_ias_transfer = bool(
-            ("ias" in lower_text or "भा.प्र.से" in lower_text or "collector" in lower_text or "commissioner" in lower_text)
-            and any(kw in lower_text for kw in ("transfer", "transferred", "posted as", "posting", "बदली", "पदस्थापना"))
+            not _non_personnel_transfer
+            and ("ias" in lower_text or "भा.प्र.से" in lower_text or "collector" in lower_text or "commissioner" in lower_text)
+            and any(kw in lower_text for kw in ("transfer order", "transferred", "posted as", "posting", "बदली", "पदस्थापना"))
         )
 
         # 2. Extract all monetary amounts (Crores & Lakhs) with local context boundaries
@@ -1333,19 +1349,147 @@ STRICT BANKING EXTRACTION RULES:
         return self._enforce_banking_guardrails(validated, full_text=original_corpus, gr_record=gr_record, is_heuristic=True)
 
     @staticmethod
-    def _parse_officer_lines_heuristic(text: str) -> List[OfficerTransferItem]:
+    def _extract_posting_location(desig: str) -> str:
+        clean = (desig or "").strip().rstrip(".,;")
+        if not clean:
+            return ""
+        parts = [p.strip() for p in re.split(r"[,;.]\s*", clean) if p.strip()]
+        if parts:
+            tail = parts[-1]
+            # Keep short city/district suffixes like "MUMBAI", "Navi Mumbai", "SOLAPUR", "Pune"
+            if 2 <= len(tail) <= 28 and re.fullmatch(r"[A-Za-z][A-Za-z \-]{1,27}", tail):
+                if not any(w in tail.lower() for w in ("department", "corporation", "board", "authority", "commissioner", "director", "secretary", "society", "limited", "office", "division")):
+                    return tail.title() if tail.isupper() else tail
+        if is_pune_posting(clean):
+            return "Pune"
+        if "mumbai" in clean.lower() or "mantralaya" in clean.lower():
+            return "Mumbai"
+        return "Maharashtra"
+
+    @classmethod
+    def _parse_mahaias_notice_text(
+        cls,
+        text: str,
+        fallback_date: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Deterministically parses official MahaIAS / GAD numbered transfer lists
+        including `(IAS:RR:YYYY)`, `(IAS:SCS:YYYY)`, `(Appointment by Promotion, DoPT ...)`,
+        and `Change the order dated ... and has been posted as ...`.
+        """
+        if not text:
+            return []
+        raw = text.replace("\r\n", "\n").replace("\r", "\n")
+        header_date = fallback_date or ist_today().isoformat()
+        hdr_m = re.search(r"dated\s+(\d{2})[./-](\d{2})[./-](\d{4})", raw[:200], re.IGNORECASE)
+        if hdr_m:
+            header_date = f"{hdr_m.group(3)}-{hdr_m.group(2)}-{hdr_m.group(1)}"
+
+        chunks = re.split(r"(?:^|\n)\s*\d{1,3}[.)]\s+", raw)
+        results: List[Dict[str, Any]] = []
+        verb_re = re.compile(
+            r"(?:change\s+the\s+order\s+dated\s+[\d./-]+\s+and\s+)?(?:has\s+been|is|was|are)?\s*(?:posted\s*/\s*appointed|posted|appointed)\s+as\s+(.+)$",
+            re.IGNORECASE,
+        )
+        entry_re = re.compile(
+            r"^(?:(?P<title>Shri\.?|Smt\.?|Dr\.?|Mr\.?|Ms\.?|Mrs\.?|Kum\.?)\s*)?"
+            r"(?P<name>[A-Z][A-Za-z.\- ]{2,70}?)\s*"
+            r"[\(\[](?P<meta>[^\)\]]+(?:\([^\)]*\)[^\)\]]*)*)[\)\]]\s*(?P<rest>.+)$"
+        )
+
+        for chunk in chunks:
+            line = re.sub(r"\s+", " ", chunk).strip()
+            if len(line) < 20:
+                continue
+            m = entry_re.match(line)
+            if not m:
+                continue
+            meta = m.group("meta").strip()
+            rest = m.group("rest").strip()
+            if not any(k in meta.lower() for k in ("ias", "appointment by promotion", "dopt", "batch")):
+                continue
+            verb_m = verb_re.search(rest)
+            if not verb_m:
+                continue
+
+            title = (m.group("title") or "").strip()
+            raw_name = f"{title} {m.group('name').strip()}".strip() if title else m.group("name").strip()
+            name = normalize_officer_name(raw_name)
+            batch_m = re.search(r"IAS:(?:RR|SCS|NSCS|Select|[A-Z]{2}):(\d{4})", meta, re.IGNORECASE) or re.search(
+                r"Batch\s*(\d{4})", meta, re.IGNORECASE
+            )
+            batch_year = int(batch_m.group(1)) if batch_m else None
+
+            old_desig = rest[: verb_m.start()].strip(" ,.;:-")
+            old_desig = re.sub(r"^change\s+the\s+order\s+dated\s+[\d./-]+\s*(?:and)?\s*", "", old_desig, flags=re.IGNORECASE).strip()
+            new_desig = re.sub(r"\s+in\s+place\s+of\s+.*$", "", verb_m.group(1).strip(), flags=re.IGNORECASE).strip().rstrip(".")
+            if not name or not new_desig:
+                continue
+
+            old_loc = cls._extract_posting_location(old_desig) if old_desig else ""
+            new_loc = cls._extract_posting_location(new_desig)
+            is_pune = is_pune_posting(f"{old_desig} {old_loc} {new_desig} {new_loc}")
+
+            norm_old = re.sub(r"[^a-z0-9]+", "", old_desig.lower())
+            norm_new = re.sub(r"[^a-z0-9]+", "", new_desig.lower())
+            if norm_old and norm_old == norm_new:
+                action = "Promotion / retained in same post — verify updated signing mandate with department."
+            elif is_pune:
+                action = f"High-priority Pune desk outreach: engage {name} on Signatory Transition (CASA/Escrow/DBT)."
+            else:
+                action = f"Engage {name} on Signatory Transition and institutional CASA/Escrow mandates."
+
+            results.append(
+                {
+                    "officer_name": name,
+                    "cadre": "IAS",
+                    "batch_year": batch_year,
+                    "old_designation": old_desig[:250],
+                    "new_designation": new_desig[:250],
+                    "old_department": old_desig[:250],
+                    "new_department": new_desig[:250],
+                    "old_location": old_loc[:100],
+                    "new_location": (new_loc or ("Pune" if is_pune else "Maharashtra"))[:100],
+                    "transfer_date": header_date,
+                    "is_pune_relevant": is_pune,
+                    "action_recommended": action,
+                }
+            )
+        return results
+
+    @classmethod
+    def _parse_officer_lines_heuristic(cls, text: str) -> List[OfficerTransferItem]:
+        parsed = cls._parse_mahaias_notice_text(text)
+        if parsed:
+            return [
+                OfficerTransferItem(
+                    officer_name=item["officer_name"],
+                    cadre=item["cadre"],
+                    batch_year=item["batch_year"],
+                    old_designation=item["old_designation"],
+                    new_designation=item["new_designation"],
+                    old_department=item["old_department"],
+                    new_department=item["new_department"],
+                    old_location=item["old_location"],
+                    new_location=item["new_location"],
+                    is_pune_relevant=item["is_pune_relevant"],
+                    action_recommended=item["action_recommended"],
+                )
+                for item in parsed
+            ]
+
         items: List[OfficerTransferItem] = []
         pattern = re.compile(
-            r"(?:Shri\.?|Smt\.?|Dr\.?|Mr\.?|Ms\.?)\s+([A-Z][A-Za-z.\s]{3,50}?),\s*IAS"
+            r"(?:Shri\.?|Smt\.?|Dr\.?|Mr\.?|Ms\.?)\s+([A-Z][A-Za-z.\- ]{3,50}?),\s*IAS"
             r"(?:\s*\(Batch\s*(\d{4})\))?[^.\n]*?(?:posted\s+as|appointed\s+as)\s+([^.\n]{5,120})",
             re.IGNORECASE,
         )
         for m in pattern.finditer(text):
-            name = f"{m.group(1).strip()}, IAS"
+            name = normalize_officer_name(m.group(1))
             batch = int(m.group(2)) if m.group(2) else None
             new_desig = m.group(3).strip()
-            pune_rel = any(k in new_desig.lower() for k in ("pune", "pmc", "pcmc", "pmrda", "sarthi", "baramati"))
-            loc = "Pune" if pune_rel else ("Mumbai" if "mumbai" in new_desig.lower() or "mantralaya" in new_desig.lower() else "Maharashtra")
+            pune_rel = is_pune_posting(new_desig)
+            loc = cls._extract_posting_location(new_desig)
             items.append(
                 OfficerTransferItem(
                     officer_name=name,
@@ -1363,16 +1507,22 @@ STRICT BANKING EXTRACTION RULES:
     # ==========================================================================
     # Google Search-Grounded IAS / Commissioner / Collector Transfer Radar
     # ==========================================================================
-    def fetch_grounded_ias_transfers(self) -> List[Dict[str, Any]]:
+    def fetch_grounded_ias_transfers(self) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """
-        Uses `gemini-2.5-flash` with Google Search grounding to find verified
-        last-48h Maharashtra IAS / Municipal Commissioner / Collector / ZP CEO transfers.
-        Strictly returns ONLY items backed by real URLs in `grounding_metadata.grounding_chunks`.
+        Optional secondary radar using Google Search grounding (`config.yaml` model)
+        to find verified last-14-day Maharashtra IAS transfers backed by real URLs in
+        `grounding_metadata.grounding_chunks`. Disabled by default unless Vertex AI is
+        active or `ENABLE_GROUNDED_IAS_SEARCH=true` to avoid burning Free Tier quota.
+        Returns `(verified_items, status_or_error)`.
         """
+        flag = (os.getenv("ENABLE_GROUNDED_IAS_SEARCH") or "").strip().lower()
+        enabled = flag == "true" if flag else self.use_vertex
+        if not enabled:
+            return [], "disabled"
         if not self.client or not HAS_GENAI:
-            return []
+            return [], "client_unavailable"
 
-        today_iso = datetime.date.today().isoformat()
+        today_iso = ist_today().isoformat()
         prompt = (
             f"Today is {today_iso}. Search verified official Maharashtra government notifications and major Indian "
             "news portals from the last 14 days for confirmed senior Maharashtra IAS officer, Municipal Commissioner "
@@ -1406,9 +1556,10 @@ STRICT BANKING EXTRACTION RULES:
                 break
 
         if response is None:
+            err_msg = str(last_ground_err or "no_response")[:300]
             if last_ground_err:
                 logger.warning("Grounded IAS transfer search exhausted models: %s", last_ground_err)
-            return []
+            return [], err_msg
 
         try:
             grounded_urls: List[str] = []
@@ -1436,16 +1587,16 @@ STRICT BANKING EXTRACTION RULES:
                         support_spans.append((seg_txt, uris))
 
             if not grounded_urls:
-                return []
+                return [], "no_grounded_urls"
 
             raw_txt = (response.text or "").strip()
             json_match = re.search(r"\[[\s\S]*\]", raw_txt)
             if not json_match:
-                return []
+                return [], "no_json_array"
 
             parsed_list = json.loads(json_match.group(0))
             if not isinstance(parsed_list, list):
-                return []
+                return [], "invalid_json_shape"
 
             verified_items: List[Dict[str, Any]] = []
             grounded_set = set(grounded_urls)
@@ -1463,15 +1614,16 @@ STRICT BANKING EXTRACTION RULES:
                 if "group-b" in f"{cadre_str} {new_desig}".lower() or "गट-ब" in f"{cadre_str} {new_desig}":
                     continue
 
-                # 1. Exact per-officer citation lookup via grounding_supports segment match
+                # 1. Exact per-officer citation lookup (require >=2 tokens when available to avoid surname collisions)
                 name_tokens = [
                     t.lower()
                     for t in re.split(r"[^A-Za-z]+", name)
                     if len(t) >= 4 and t.lower() not in skip_titles
                 ]
+                min_matches = 2 if len(name_tokens) >= 2 else 1
                 verified_url = ""
                 for seg_txt, uris in support_spans:
-                    if name_tokens and any(tok in seg_txt for tok in name_tokens):
+                    if name_tokens and sum(1 for tok in name_tokens if tok in seg_txt) >= min_matches:
                         verified_url = uris[0]
                         break
 
@@ -1504,7 +1656,10 @@ STRICT BANKING EXTRACTION RULES:
                         "transfer_date": str(entry.get("transfer_date") or today_iso),
                         "is_pune_relevant": bool(
                             entry.get("is_pune_relevant")
-                            or any(k in f"{new_desig} {entry.get('new_location', '')}".lower() for k in ("pune", "pmc", "pcmc", "pmrda"))
+                            or is_pune_posting(
+                                f"{entry.get('old_designation', '')} {entry.get('old_location', '')} "
+                                f"{new_desig} {entry.get('new_location', '')}"
+                            )
                         ),
                         "action_recommended": str(
                             entry.get("action_recommended")
@@ -1514,7 +1669,7 @@ STRICT BANKING EXTRACTION RULES:
                         "source_type": "Google_Search_Grounded",
                     }
                 )
-            return verified_items
+            return verified_items, None
         except Exception as exc:
             logger.warning("Grounded IAS transfer search failed: %s", exc)
-            return []
+            return [], str(exc)[:300]

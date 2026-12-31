@@ -42,6 +42,7 @@ jobs:
       APP_MODE: production
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-3.8-flash' }}
+      ENABLE_GROUNDED_IAS_SEARCH: ${{ secrets.ENABLE_GROUNDED_IAS_SEARCH || 'false' }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
       TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}

@@ -28,6 +28,14 @@ import urllib3
 import yaml
 
 from ai_extractor import safe_fetch_pdf_bytes
+from database import ist_today
+
+try:
+    import certifi
+
+    _CA_BUNDLE: bool | str = certifi.where()
+except ImportError:  # pragma: no cover
+    _CA_BUNDLE = True
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -36,6 +44,8 @@ logger = logging.getLogger("ingestion")
 
 GOV_PORTAL_URL = "https://gr.maharashtra.gov.in/1145/Government-Resolutions"
 GOV_BASE_URL = "https://gr.maharashtra.gov.in"
+MAHAIAS_PORTAL_URL = "https://mahaias.maharashtra.gov.in/mahaias/public/notification"
+MAHAIAS_NOTICE_API = "https://mahaias.maharashtra.gov.in/mahaias/appcontroller/notice/{month_year}"
 MAX_INGEST_PDF_BYTES = 15 * 1024 * 1024  # 15 MB cap per ingested PDF
 
 _DEPT_CODE_MAP: Dict[str, Tuple[str, str]] = {
@@ -119,6 +129,11 @@ _FINANCIAL_SIGNAL_KEYWORDS = (
     "nodal",
     "ias",
     "transfer",
+    "posting",
+    "posted",
+    "promotion",
+    "collector",
+    "commissioner",
     "pune",
     "pmrda",
     "pmc",
@@ -135,6 +150,12 @@ _FINANCIAL_SIGNAL_KEYWORDS = (
     "वितरित",
     "अनुदान",
     "बदली",
+    "पदस्थापना",
+    "नियुक्ती",
+    "जिल्हाधिकारी",
+    "आयुक्त",
+    "मुख्य कार्यकारी",
+    "भा.प्र.से",
     "पुणे",
     "सारथी",
     "पिंपरी",
@@ -246,6 +267,7 @@ class MahGRsGitHubSource(BaseIngestionSource):
         portal_cfg = ing_cfg.get("gov_portal", {})
 
         self.gov_portal_url = portal_cfg.get("url", GOV_PORTAL_URL)
+        self.mahaias_portal_url = ing_cfg.get("mahaias_portal", {}).get("url", MAHAIAS_PORTAL_URL)
         self.owner = prim_cfg.get("repo_owner", "orgpedia")
         self.repo = prim_cfg.get("repo_name", "mahGRs")
         self.live_index_repo = prim_cfg.get("live_index_repo", "mahgetNewGRs3")
@@ -339,6 +361,111 @@ class MahGRsGitHubSource(BaseIngestionSource):
         combined_error = " | ".join(errors)
         logger.error("All live ingestion tiers failed: %s", combined_error)
         return [], last_commit_hash or "", "failed", combined_error
+
+    # ==========================================================================
+    # Direct Official GAD MahaIAS Transfer Portal (JSON, 0 Playwright, 0 tokens)
+    # ==========================================================================
+    def fetch_mahaias_transfer_notices(
+        self,
+        months_back: int = 1,
+        since_date: Optional[str] = None,
+        until_date: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        """
+        Fetches official Maharashtra IAS transfer notices from the public GAD
+        MahaIAS JSON endpoint (`/mahaias/appcontroller/notice/{Month-YYYY}`).
+        Returns `(notices, error_detail)`.
+        """
+        today = ist_today()
+        target_months: List[datetime.date] = []
+        base_first = today.replace(day=1)
+
+        if since_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", since_date.strip()[:10]):
+            start_d = datetime.date.fromisoformat(since_date.strip()[:10]).replace(day=1)
+            end_d = (
+                datetime.date.fromisoformat(until_date.strip()[:10]).replace(day=1)
+                if until_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", until_date.strip()[:10])
+                else base_first
+            )
+            cur = end_d
+            while cur >= start_d and len(target_months) < 12:
+                target_months.append(cur)
+                cur = (cur - datetime.timedelta(days=1)).replace(day=1)
+        else:
+            count = max(1, months_back + (1 if today.day <= 5 else 0))
+            cur = base_first
+            for _ in range(count):
+                target_months.append(cur)
+                cur = (cur - datetime.timedelta(days=1)).replace(day=1)
+
+        notices: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json,text/plain,*/*",
+            "Referer": self.mahaias_portal_url,
+        }
+
+        for m_date in target_months:
+            month_year = m_date.strftime("%B-%Y")
+            url = MAHAIAS_NOTICE_API.format(month_year=month_year)
+            resp = None
+            last_err: Optional[Exception] = None
+            # Scoped certifi-first TLS fallback matching `*.maharashtra.gov.in` policy
+            for verify_ssl in (_CA_BUNDLE, False):
+                try:
+                    resp = requests.get(url, headers=headers, timeout=(4.0, 15.0), verify=verify_ssl)
+                    last_err = None
+                    break
+                except requests.exceptions.SSLError as exc:
+                    last_err = exc
+                    continue
+                except requests.RequestException as exc:
+                    last_err = exc
+                    break
+            if resp is None:
+                errors.append(f"{month_year}: {type(last_err).__name__}: {last_err}")
+                continue
+            if resp.status_code != 200:
+                errors.append(f"{month_year}: HTTP {resp.status_code}")
+                continue
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                errors.append(f"{month_year}: invalid JSON ({exc})")
+                continue
+            if not isinstance(payload, list):
+                errors.append(f"{month_year}: unexpected JSON shape")
+                continue
+
+            for entry in payload:
+                if not isinstance(entry, dict):
+                    continue
+                n_date = normalize_date_str(str(entry.get("date") or entry.get("title") or ""))
+                if not _in_date_window(n_date, since_date, until_date):
+                    continue
+                notices.append(
+                    {
+                        "date": n_date,
+                        "title": str(entry.get("title") or f"IAS Transfer order {n_date}").strip(),
+                        "details": str(entry.get("details") or "").strip(),
+                        "transferpdf": str(entry.get("transferpdf") or "").strip(),
+                        "noticepdf": str(entry.get("noticepdf") or "").strip(),
+                        "source_url": self.mahaias_portal_url,
+                        "source_type": "MahaIAS_GAD",
+                    }
+                )
+
+        if errors and not notices:
+            err_msg = "MahaIAS fetch failed: " + "; ".join(errors)
+            logger.warning(err_msg)
+            return [], err_msg
+        if errors:
+            logger.warning("MahaIAS partial errors: %s", "; ".join(errors))
+        return notices, ("; ".join(errors) if errors else None)
 
     # ==========================================================================
     # Tier 1: Headless Chromium on gr.maharashtra.gov.in
